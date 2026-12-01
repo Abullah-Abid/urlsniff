@@ -1,0 +1,41 @@
+# Operating system and editor files.
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Local configuration and credentials.
+.env
+.env.*
+!.env.example
+wp-config.php
+wp-config-local.php
+
+# Composer and JavaScript development dependencies.
+/vendor/
+/node_modules/
+
+# Local WordPress installations and runtime data.
+/wordpress/
+/wp/
+/wp-admin/
+/wp-includes/
+/wp-content/
+*.sql
+*.sql.gz
+
+# Test output, logs, caches, and release archives.
+.phpunit.cache/
+.phpunit.result.cache
+/coverage/
+/build/
+/dist/
+/tmp/
+/temp/
+*.log
+*.cache
+*.zip
