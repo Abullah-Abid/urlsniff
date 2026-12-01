@@ -2,6 +2,8 @@
 
 UrlSniff is a lightweight, privacy-first WordPress plugin for auditing broken links, redirects, and image URLs in your site's content.
 
+**Author:** Muhammad Abdullah
+
 ## Features
 
 - Scheduled background scans in bounded batches.
