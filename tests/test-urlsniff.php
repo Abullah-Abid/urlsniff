@@ -14,29 +14,249 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 		$this->assertWPError( \UrlSniff\Url_Checker::validate( 'file:///etc/passwd' ) );
 	}
 
+	public function test_local_urls_are_allowed_only_for_the_configured_internal_origin() {
+		$original_home = get_option( 'home' );
+		update_option( 'home', 'http://localhost/plugin-dev' );
+		try {
+			$url = 'http://localhost/plugin-dev/working';
+			$this->assertTrue( \UrlSniff\Scanner::is_internal( $url ) );
+			$this->assertSame( $url, \UrlSniff\Url_Checker::validate( $url, true ) );
+			$this->assertTrue( \UrlSniff\Scanner::is_internal( 'http://localhost/urlsniff-test/working' ) );
+			$this->assertFalse( \UrlSniff\Scanner::is_internal( 'http://localhost:8080/plugin-dev/working' ) );
+			$this->assertWPError( \UrlSniff\Url_Checker::validate( 'http://localhost/plugin-dev/working' ) );
+		} finally {
+			update_option( 'home', $original_home );
+		}
+	}
+
+	public function test_absolute_urls_resolve_against_subdirectory_install_correctly() {
+		$original_home = get_option( 'home' );
+		update_option( 'home', 'http://localhost/plugin-dev' );
+		try {
+			$this->assertSame( 'http://localhost/plugin-dev/relative', \UrlSniff\Scanner::absolute_url( 'relative' ) );
+			$this->assertSame( 'http://localhost/urlsniff-test/root-relative', \UrlSniff\Scanner::absolute_url( '/urlsniff-test/root-relative' ) );
+			$this->assertSame( 'http://localhost/plugin-dev/protocol-relative', \UrlSniff\Scanner::absolute_url( '//localhost/plugin-dev/protocol-relative' ) );
+		} finally {
+			update_option( 'home', $original_home );
+		}
+	}
+
+	public function test_external_redirect_to_localhost_is_blocked() {
+		add_filter( 'pre_http_request', array( $this, 'mock_http' ), 10, 3 );
+		$result = \UrlSniff\Url_Checker::check( 'https://example.org/to-local' );
+		remove_filter( 'pre_http_request', array( $this, 'mock_http' ), 10 );
+		$this->assertSame( 'blocked', $result['status'] );
+		$this->assertStringContainsString( 'Private', $result['error'] );
+	}
+
+	public function test_local_internal_links_can_be_checked_with_the_wordpress_http_api() {
+		$original_home = get_option( 'home' );
+		update_option( 'home', 'http://localhost/plugin-dev' );
+		add_filter( 'pre_http_request', array( $this, 'mock_http' ), 10, 3 );
+		try {
+			$result = \UrlSniff\Url_Checker::check( 'http://localhost/plugin-dev/working', array(), true );
+		} finally {
+			remove_filter( 'pre_http_request', array( $this, 'mock_http' ), 10 );
+			update_option( 'home', $original_home );
+		}
+		$this->assertSame( 200, $result['code'] );
+		$this->assertSame( 'ok', $result['status'] );
+	}
+
 	public function test_activation_creates_prefixed_table_and_defaults() {
 		\UrlSniff\Database::activate();
 		global $wpdb;
 		$table = \UrlSniff\Database::table_name();
+		$history_table = \UrlSniff\Database::history_table_name();
 		$this->assertSame( $table, $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) );
+		$this->assertSame( $history_table, $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $history_table ) ) );
 		$this->assertIsArray( get_option( 'urlsniff_settings' ) );
 	}
 
+	public function test_scan_history_retains_only_the_latest_25_summaries() {
+		\UrlSniff\Database::activate();
+		for ( $scan = 0; $scan < 27; $scan++ ) {
+			$saved = \UrlSniff\Database::save_scan_history(
+				array(
+					'scan_id' => wp_generate_uuid4(),
+					'status'  => 'completed',
+					'started' => time() - 60,
+					'finished'=> time(),
+					'total'   => 3,
+					'done'    => 3,
+				)
+			);
+			$this->assertTrue( $saved );
+		}
+		$this->assertCount( 25, \UrlSniff\Database::get_scan_history( 25 ) );
+	}
+
+	public function test_ignore_rules_match_exact_url_domain_path_prefix_and_post() {
+		$settings = array(
+			'ignore_urls'     => array( 'https://ignore.example/path' ),
+			'ignore_domains'  => array( 'vendor.example' ),
+			'ignore_paths'    => array( 'https://site.example/archive/' ),
+			'ignore_post_ids' => array( 42 ),
+		);
+		$this->assertTrue( \UrlSniff\Scanner::should_ignore( 'https://ignore.example/path', 1, $settings ) );
+		$this->assertTrue( \UrlSniff\Scanner::should_ignore( 'https://cdn.vendor.example/asset', 1, $settings ) );
+		$this->assertFalse( \UrlSniff\Scanner::should_ignore( 'https://notvendor.example/asset', 1, $settings ) );
+		$this->assertTrue( \UrlSniff\Scanner::should_ignore( 'https://site.example/archive/2026/page', 1, $settings ) );
+		$this->assertTrue( \UrlSniff\Scanner::should_ignore( 'https://other.example/page', 42, $settings ) );
+	}
+
+	public function test_automatic_scan_schedule_can_be_changed_and_disabled() {
+		$scanner = \UrlSniff\Scanner::instance();
+		try {
+			$this->assertTrue( $scanner->configure_schedule( 'daily' ) );
+			$this->assertSame( 'daily', wp_get_scheduled_event( \UrlSniff\Scanner::SCHEDULE_HOOK )->schedule );
+			$this->assertTrue( $scanner->configure_schedule( 'weekly' ) );
+			$this->assertSame( 'weekly', wp_get_scheduled_event( \UrlSniff\Scanner::SCHEDULE_HOOK )->schedule );
+			$this->assertTrue( $scanner->configure_schedule( 'monthly' ) );
+			$this->assertSame( 'urlsniff_monthly', wp_get_scheduled_event( \UrlSniff\Scanner::SCHEDULE_HOOK )->schedule );
+			$this->assertTrue( $scanner->configure_schedule( 'off' ) );
+			$this->assertFalse( wp_get_scheduled_event( \UrlSniff\Scanner::SCHEDULE_HOOK ) );
+		} finally {
+			$scanner->configure_schedule( 'off' );
+		}
+	}
+
+	public function test_automatic_scan_does_not_replace_an_active_manual_scan() {
+		\UrlSniff\Database::activate();
+		$post_id = self::factory()->post->create();
+		\UrlSniff\Database::save_result( $post_id, array( 'url' => 'https://old.example/missing', 'text' => 'Old', 'type' => 'link' ), array( 'code' => 404, 'final_url' => 'https://old.example/missing', 'status' => 'broken', 'error' => '' ) );
+		$previous = get_option( \UrlSniff\Scanner::STATE_OPTION, null );
+		update_option( \UrlSniff\Scanner::STATE_OPTION, array( 'scan_id' => 'manual-active-test', 'active' => true, 'status' => 'scanning', 'total' => 1, 'done' => 0, 'last_activity' => time() ), false );
+
+		try {
+			$progress = \UrlSniff\Scanner::instance()->start( false );
+			$scan_id = get_option( \UrlSniff\Scanner::STATE_OPTION )['scan_id'];
+			$result_count = (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() );
+		} finally {
+			if ( null === $previous ) {
+				delete_option( \UrlSniff\Scanner::STATE_OPTION );
+			} else {
+				update_option( \UrlSniff\Scanner::STATE_OPTION, $previous, false );
+			}
+		}
+
+		$this->assertWPError( $progress );
+		$this->assertSame( 'urlsniff_scan_active', $progress->get_error_code() );
+		$this->assertSame( 'manual-active-test', $scan_id );
+		$this->assertSame( 1, $result_count );
+	}
+
 	public function test_deactivation_clears_scan_schedule() {
-		wp_schedule_single_event( time() + 60, 'urlsniff_process_batch' );
+		wp_schedule_single_event( time() + 60, 'urlsniff_process_batch', array( 'test-scan' ) );
 		\UrlSniff\Scanner::deactivate();
+		$this->assertFalse( wp_next_scheduled( 'urlsniff_process_batch', array( 'test-scan' ) ) );
+	}
+
+	public function test_starting_a_scan_clears_previous_results_and_initializes_progress() {
+		\UrlSniff\Database::activate();
+		$post_id = self::factory()->post->create();
+		\UrlSniff\Database::save_result( $post_id, array( 'url' => 'https://old.example/missing', 'text' => 'Old', 'type' => 'link' ), array( 'code' => 404, 'final_url' => 'https://old.example/missing', 'status' => 'broken', 'error' => '' ) );
+		$this->assertSame( 1, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+		$progress = \UrlSniff\Scanner::instance()->start();
+		$this->assertNotWPError( $progress );
+		$this->assertSame( 0, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+		$this->assertSame( 'preparing', $progress['status'] );
+		$this->assertSame( 0, $progress['done'] );
+		$this->assertGreaterThan( 0, $progress['total'] );
+		$this->assertNotEmpty( wp_next_scheduled( 'urlsniff_process_batch', array( $progress['scan_id'] ) ) );
+	}
+
+	public function test_busy_scan_lock_does_not_clear_existing_results() {
+		\UrlSniff\Database::activate();
+		$post_id = self::factory()->post->create();
+		\UrlSniff\Database::save_result( $post_id, array( 'url' => 'https://old.example/missing', 'text' => 'Old', 'type' => 'link' ), array( 'code' => 404, 'final_url' => 'https://old.example/missing', 'status' => 'broken', 'error' => '' ) );
+		add_option( \UrlSniff\Scanner::LOCK_OPTION, 'test-lock|' . time(), '', false );
+		$progress = \UrlSniff\Scanner::instance()->start();
+		delete_option( \UrlSniff\Scanner::LOCK_OPTION );
+		$this->assertWPError( $progress );
+		$this->assertSame( 'urlsniff_scan_busy', $progress->get_error_code() );
+		$this->assertSame( 1, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+	}
+
+	public function test_clear_results_removes_rows_when_no_scan_is_active() {
+		\UrlSniff\Database::activate();
+		$post_id = self::factory()->post->create();
+		\UrlSniff\Database::save_result( $post_id, array( 'url' => 'https://old.example/missing', 'text' => 'Old', 'type' => 'link' ), array( 'code' => 404, 'final_url' => 'https://old.example/missing', 'status' => 'broken', 'error' => '' ) );
+		$this->assertSame( 1, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+
+		$deleted = \UrlSniff\Scanner::instance()->clear_results();
+
+		$this->assertSame( 1, $deleted );
+		$this->assertSame( 0, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+	}
+
+	public function test_clear_results_preserves_rows_while_scan_is_active() {
+		\UrlSniff\Database::activate();
+		$post_id = self::factory()->post->create();
+		\UrlSniff\Database::save_result( $post_id, array( 'url' => 'https://old.example/missing', 'text' => 'Old', 'type' => 'link' ), array( 'code' => 404, 'final_url' => 'https://old.example/missing', 'status' => 'broken', 'error' => '' ) );
+		$previous = get_option( \UrlSniff\Scanner::STATE_OPTION, null );
+		update_option( \UrlSniff\Scanner::STATE_OPTION, array( 'scan_id' => 'active-clear-test', 'active' => true, 'status' => 'scanning', 'total' => 1, 'done' => 0, 'last_activity' => time() ), false );
+
+		try {
+			$cleared = \UrlSniff\Scanner::instance()->clear_results();
+		} finally {
+			if ( null === $previous ) {
+				delete_option( \UrlSniff\Scanner::STATE_OPTION );
+			} else {
+				update_option( \UrlSniff\Scanner::STATE_OPTION, $previous, false );
+			}
+		}
+
+		$this->assertWPError( $cleared );
+		$this->assertSame( 'urlsniff_scan_active', $cleared->get_error_code() );
+		$this->assertSame( 1, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+	}
+
+	public function test_starting_with_no_posts_completes_without_scheduling() {
+		\UrlSniff\Database::activate();
+		$progress = \UrlSniff\Scanner::instance()->start();
+		$this->assertNotWPError( $progress );
+		$this->assertSame( 'completed', $progress['status'] );
+		$this->assertFalse( $progress['active'] );
+		$this->assertSame( 0, $progress['total'] );
+		$this->assertSame( 0, $progress['done'] );
+		$this->assertNull( $progress['percent'] );
+		$this->assertSame( $progress['scan_id'], \UrlSniff\Database::get_scan_history( 25 )[0]['scan_id'] );
 		$this->assertFalse( wp_next_scheduled( 'urlsniff_process_batch' ) );
+	}
+
+	public function test_stale_scan_is_reported_as_interrupted() {
+		$previous = get_option( \UrlSniff\Scanner::STATE_OPTION, null );
+		update_option(
+			\UrlSniff\Scanner::STATE_OPTION,
+			array( 'scan_id' => 'stale-test', 'active' => true, 'status' => 'scanning', 'total' => 4, 'done' => 1, 'last_activity' => time() - \UrlSniff\Scanner::LOCK_TTL - 1 ),
+			false
+		);
+		try {
+			$progress = \UrlSniff\Scanner::instance()->get_progress();
+			$this->assertFalse( $progress['active'] );
+			$this->assertSame( 'interrupted', $progress['status'] );
+			$this->assertSame( 25, $progress['percent'] );
+			$this->assertNotEmpty( $progress['error'] );
+		} finally {
+			if ( null === $previous ) {
+				delete_option( \UrlSniff\Scanner::STATE_OPTION );
+			} else {
+				update_option( \UrlSniff\Scanner::STATE_OPTION, $previous, false );
+			}
+		}
 	}
 
 	public function test_large_scans_process_in_bounded_cursor_batches() {
 		self::factory()->post->create_many( 60, array( 'post_content' => 'Plain text without links.' ) );
 		$scanner = \UrlSniff\Scanner::instance();
 		$scanner->start();
-		$scanner->process_batch();
+		$state = get_option( 'urlsniff_scan_state' );
+		$scanner->process_batch( $state['scan_id'] );
 		$state = get_option( 'urlsniff_scan_state' );
 		$this->assertLessThan( $state['total'], $state['done'] );
 		for ( $batch = 0; $batch < 5 && ! empty( $state['active'] ); $batch++ ) {
-			$scanner->process_batch();
+			$scanner->process_batch( $state['scan_id'] );
 			$state = get_option( 'urlsniff_scan_state' );
 		}
 		$this->assertFalse( $state['active'] );
@@ -60,6 +280,9 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 	}
 
 	public function mock_http( $preempt, $args, $url ) {
+		if ( false !== strpos( $url, '/to-local' ) ) {
+			return array( 'headers' => array( 'location' => 'http://localhost/plugin-dev/private' ), 'body' => '', 'response' => array( 'code' => 302, 'message' => 'Found' ), 'cookies' => array(), 'filename' => null );
+		}
 		if ( false !== strpos( $url, '/redirect' ) ) {
 			return array( 'headers' => array( 'location' => 'https://example.org/missing' ), 'body' => '', 'response' => array( 'code' => 302, 'message' => 'Found' ), 'cookies' => array(), 'filename' => null );
 		}
@@ -83,5 +306,8 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 		require dirname( __DIR__ ) . '/uninstall.php';
 		$this->assertFalse( get_option( 'urlsniff_settings' ) );
 		$this->assertFalse( get_option( 'urlsniff_db_version' ) );
+		$this->assertFalse( get_option( 'urlsniff_scan_state' ) );
+		$this->assertFalse( get_option( 'urlsniff_scan_lock' ) );
+		$this->assertNotSame( \UrlSniff\Database::history_table_name(), $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SHOW TABLES LIKE %s', \UrlSniff\Database::history_table_name() ) ) );
 	}
 }

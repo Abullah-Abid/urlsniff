@@ -9,9 +9,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class Url_Checker {
 	const MAX_REDIRECTS = 5;
 
-	public static function validate( $url ) {
+	public static function validate( $url, $allow_internal = false ) {
 		$url = trim( (string) $url );
-		if ( '' === $url || strlen( $url ) > 2048 || ! wp_http_validate_url( $url ) ) {
+		if ( '' === $url || strlen( $url ) > 2048 ) {
 			return new \WP_Error( 'urlsniff_invalid_url', __( 'The URL is invalid.', 'urlsniff' ) );
 		}
 		$parts = wp_parse_url( $url );
@@ -19,8 +19,15 @@ final class Url_Checker {
 			return new \WP_Error( 'urlsniff_invalid_url', __( 'Only public HTTP and HTTPS URLs are supported.', 'urlsniff' ) );
 		}
 		$host = strtolower( rtrim( $parts['host'], '.' ) );
-		if ( 'localhost' === $host || str_ends_with( $host, '.localhost' ) || str_ends_with( $host, '.local' ) || str_ends_with( $host, '.internal' ) ) {
+		$trusted_local_origin = $allow_internal && Scanner::is_internal( $url ) && self::is_local_install_host( $host );
+		if ( ! $trusted_local_origin && ( 'localhost' === $host || str_ends_with( $host, '.localhost' ) || str_ends_with( $host, '.local' ) || str_ends_with( $host, '.internal' ) ) ) {
 			return new \WP_Error( 'urlsniff_private_host', __( 'Private network hosts are blocked.', 'urlsniff' ) );
+		}
+		if ( $trusted_local_origin ) {
+			return esc_url_raw( $url, array( 'http', 'https' ) );
+		}
+		if ( ! wp_http_validate_url( $url ) ) {
+			return new \WP_Error( 'urlsniff_invalid_url', __( 'The URL is invalid.', 'urlsniff' ) );
 		}
 		$addresses = array();
 		if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
@@ -48,15 +55,17 @@ final class Url_Checker {
 		return esc_url_raw( $url, array( 'http', 'https' ) );
 	}
 
-	public static function check( $url, $settings = array() ) {
+	public static function check( $url, $settings = array(), $allow_internal = false ) {
 		$timeout = isset( $settings['timeout'] ) ? min( 15, max( 3, absint( $settings['timeout'] ) ) ) : 8;
 		$current = $url;
 		for ( $hop = 0; $hop <= self::MAX_REDIRECTS; $hop++ ) {
-			$validated = self::validate( $current );
+			$local_request = $allow_internal && Scanner::is_internal( $current ) && self::is_local_install_host( (string) wp_parse_url( $current, PHP_URL_HOST ) );
+			$validated = self::validate( $current, $local_request );
 			if ( is_wp_error( $validated ) ) {
 				return array( 'code' => 0, 'final_url' => $current, 'status' => 'blocked', 'error' => $validated->get_error_message() );
 			}
-			$response = wp_safe_remote_request(
+			$request = $local_request ? 'wp_remote_request' : 'wp_safe_remote_request';
+			$response = $request(
 				$validated,
 				array(
 					'method'              => 'GET',
@@ -64,7 +73,7 @@ final class Url_Checker {
 					'redirection'         => 0,
 					'limit_response_size' => 1024,
 					'headers'             => array( 'Range' => 'bytes=0-0', 'User-Agent' => 'UrlSniff/' . URLSNIFF_VERSION . '; ' . home_url( '/' ) ),
-					'reject_unsafe_urls'  => true,
+					'reject_unsafe_urls'  => ! $local_request,
 				)
 			);
 			if ( is_wp_error( $response ) ) {
@@ -85,5 +94,24 @@ final class Url_Checker {
 			return array( 'code' => $code, 'final_url' => $current, 'status' => $status, 'error' => '' );
 		}
 		return array( 'code' => 0, 'final_url' => $current, 'status' => 'error', 'error' => __( 'Unable to complete the request.', 'urlsniff' ) );
+	}
+
+	private static function is_local_install_host( $host ) {
+		$host = strtolower( rtrim( (string) $host, '.' ) );
+		if ( 'localhost' === $host || str_ends_with( $host, '.localhost' ) ) {
+			return true;
+		}
+		if ( filter_var( $host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
+			$address = ip2long( $host );
+			$ranges = array( array( '10.0.0.0', '10.255.255.255' ), array( '172.16.0.0', '172.31.255.255' ), array( '192.168.0.0', '192.168.255.255' ), array( '127.0.0.0', '127.255.255.255' ) );
+			foreach ( $ranges as $range ) {
+				if ( $address >= ip2long( $range[0] ) && $address <= ip2long( $range[1] ) ) {
+					return true;
+				}
+			}
+			return false;
+		}
+		$packed = @inet_pton( $host );
+		return false !== $packed && ( inet_pton( '::1' ) === $packed || 0xfc === ( ord( $packed[0] ) & 0xfe ) );
 	}
 }

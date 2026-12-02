@@ -3,7 +3,7 @@ Contributors: urlsniff
 Tags: broken links, link checker, site health, audit
 Requires at least: 6.2
 Requires PHP: 8.0
-Stable tag: 1.0.0
+Stable tag: 1.1.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -16,16 +16,20 @@ UrlSniff audits links and image sources in public post types and stores results 
 Features include:
 
 * Internal and external link checks, image URL checks, and manually followed redirects.
-* Scheduled, bounded background batches with scan progress.
+* Daily, weekly, or 30-day automatic scans using bounded background batches.
 * Searchable, status-filterable, paginated results and CSV export.
 * Individual rechecks, link URL editing, unlinking, and result dismissal.
+* A 25-scan history with broken-link trend summaries; historical URLs are not retained.
+* Exact URL, domain, URL-prefix, and post-ID scan exclusions.
+* Reviewed bulk link replacements: enter proposed URLs, preview the selected edits, then explicitly apply them.
+* Scan-aware controls, one-click results clearing, and dashboard email support.
 * Request timeouts, limited response reads, redirect caps, and checks against private or reserved IP addresses.
 
 == Installation ==
 
 1. Upload the `urlsniff` directory to `/wp-content/plugins/` or install the ZIP from Plugins > Add New > Upload Plugin.
 2. Activate UrlSniff.
-3. Open UrlSniff in the dashboard and start a scan. WP-Cron must run for background batches to continue.
+3. Open UrlSniff in the dashboard and start a scan. WP-Cron must run for background batches and automatic schedules to continue.
 
 == Frequently Asked Questions ==
 
@@ -37,11 +41,39 @@ UrlSniff blocks hosts that resolve to private or reserved IP ranges to reduce se
 
 UrlSniff processes a limited number of content records per WP-Cron request. Sites with low traffic may need a system cron configured to call WordPress cron regularly.
 
+= What does scan history retain? =
+
+The latest 25 scan summaries include status, post/result counts, broken-link counts, and errors. Historical URLs and result rows are not retained.
+
+= Does UrlSniff change content automatically? =
+
+No. UrlSniff does not guess replacement URLs. Bulk repairs require you to enter a proposed URL, review the selected changes, and explicitly confirm before UrlSniff updates post content.
+
+= How can I contact support? =
+
+Email hello.codedbyabdullah@gmail.com.
+
+= How do ignore rules work? =
+
+Settings can exclude exact URLs, a domain and its subdomains, full-URL prefixes, or selected post IDs from future scans.
+
 = What data is collected? =
 
-Only URL, post ID, link text, type, HTTP result, and timestamps are stored in the site's database. Outbound requests to the target URL disclose the normal server request metadata (including its IP address) to that URL's host.
+Current results store the URL, post ID, link text, type, HTTP result, and timestamps in the site's database. The latest 25 history entries store summary counts only, not historical URLs. Scan preferences and ignore rules are also stored locally. UrlSniff does not send audit results to a third-party service. Outbound requests disclose ordinary server request metadata (including its IP address) to each checked URL's host.
 
 == Changelog ==
+
+= 1.1.0 =
+* Add selectable daily, weekly, and 30-day automatic scans.
+* Store the latest 25 scan summaries and display broken-link trends.
+* Add URL, domain, path-prefix, and post-ID scan exclusions.
+* Add reviewed bulk link replacement with explicit confirmation.
+* Add scan-safe controls, protected result clearing, and seller email support.
+
+= 1.0.1 =
+* Refresh results and scan statistics automatically while a scan runs.
+* Reset old results and queue state when a confirmed new scan begins.
+* Allow checks to the configured local WordPress origin without permitting private external destinations.
 
 = 1.0.0 =
 * Initial release.

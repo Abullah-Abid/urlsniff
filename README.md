@@ -4,12 +4,19 @@ UrlSniff is a lightweight, privacy-first WordPress plugin for auditing broken li
 
 **Author:** Muhammad Abdullah
 
+## Support
+
+- Email: [hello.codedbyabdullah@gmail.com](mailto:hello.codedbyabdullah@gmail.com)
+
 ## Features
 
-- Scheduled background scans in bounded batches.
+- Daily, weekly, or 30-day automatic scans in bounded batches.
 - Internal and external links, image URLs, redirect destinations, and HTTP status reporting.
 - SSRF-aware URL validation, private and reserved IP blocking, request timeouts, and response-size limits.
 - Search, status filters, pagination, rechecks, inline URL editing, unlinking, result dismissal, and CSV export.
+- A 25-scan summary history with broken-link trends and configurable scan exclusions.
+- Reviewed bulk link replacements with proposed URLs, preview, and explicit confirmation.
+- Scan-aware dashboard controls, safe result clearing, and direct email support.
 - Admin settings and uninstall cleanup.
 
 ## Installation
@@ -26,7 +33,9 @@ vendor/bin/phpcs --standard=phpcs.xml.dist
 vendor/bin/phpunit
 ```
 
-See [AGENTS.md](AGENTS.md), [readme.txt](readme.txt), and [changelog.md](changelog.md). The plugin uses WordPress HTTP APIs and makes requests only when a scan or recheck is run. Requested URLs disclose ordinary HTTP request metadata to their host.
+See [readme.txt](readme.txt) and [changelog.md](changelog.md). The plugin uses WordPress HTTP APIs and makes requests only when a scan or recheck is run. Requested URLs disclose ordinary HTTP request metadata to their host.
+
+Bulk replacements are not guessed automatically: enter the proposed URL, review the preview, and explicitly apply the changes.
 
 ## License
 

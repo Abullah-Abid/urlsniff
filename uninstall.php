@@ -7,7 +7,11 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 
 global $wpdb;
 $wpdb->query( 'DROP TABLE IF EXISTS ' . $wpdb->prefix . 'urlsniff_results' );
+$wpdb->query( 'DROP TABLE IF EXISTS ' . $wpdb->prefix . 'urlsniff_scan_history' );
 delete_option( 'urlsniff_db_version' );
 delete_option( 'urlsniff_settings' );
+delete_option( 'urlsniff_schedule_error' );
 delete_option( 'urlsniff_scan_state' );
-wp_clear_scheduled_hook( 'urlsniff_process_batch' );
+delete_option( 'urlsniff_scan_lock' );
+wp_unschedule_hook( 'urlsniff_process_batch' );
+wp_clear_scheduled_hook( 'urlsniff_scheduled_scan' );
