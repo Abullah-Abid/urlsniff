@@ -3,7 +3,7 @@ Contributors: urlsniff
 Tags: broken links, link checker, site health, audit
 Requires at least: 6.2
 Requires PHP: 8.0
-Stable tag: 1.1.0
+Stable tag: 1.0.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -63,17 +63,12 @@ Current results store the URL, post ID, link text, type, HTTP result, and timest
 
 == Changelog ==
 
-= 1.1.0 =
+= 1.0.0 =
 * Add selectable daily, weekly, and 30-day automatic scans.
 * Store the latest 25 scan summaries and display broken-link trends.
 * Add URL, domain, path-prefix, and post-ID scan exclusions.
 * Add reviewed bulk link replacement with explicit confirmation.
 * Add scan-safe controls, protected result clearing, and seller email support.
-
-= 1.0.1 =
-* Refresh results and scan statistics automatically while a scan runs.
-* Reset old results and queue state when a confirmed new scan begins.
-* Allow checks to the configured local WordPress origin without permitting private external destinations.
-
-= 1.0.0 =
-* Initial release.
+* Refresh scan progress and results automatically and reset old results only after scan confirmation.
+* Safely check same-origin internal URLs while preserving protections against private external destinations.
+* Include searchable results, CSV export, scan settings, and uninstall cleanup.
