@@ -33,7 +33,7 @@ final class Admin {
 		}
 		wp_enqueue_style( 'urlsniff-admin', URLSNIFF_URL . 'assets/admin.css', array(), URLSNIFF_VERSION );
 		wp_enqueue_script( 'urlsniff-admin', URLSNIFF_URL . 'assets/admin.js', array(), URLSNIFF_VERSION, true );
-		wp_localize_script( 'urlsniff-admin', 'urlsniffConfig', array( 'ajaxUrl' => admin_url( 'admin-ajax.php' ), 'nonce' => wp_create_nonce( 'urlsniff_action' ), 'strings' => array( 'working' => __( 'Working…', 'urlsniff' ), 'waitingForScan' => __( 'Waiting for the current scan batch to finish before starting the new scan…', 'urlsniff' ), 'confirmUnlink' => __( 'Remove this link while keeping its text?', 'urlsniff' ), 'confirmDelete' => __( 'Delete this result?', 'urlsniff' ), 'confirmScan' => __( 'Start a new scan? This replaces the current scan queue.', 'urlsniff' ), 'confirmClearHistory' => __( 'Clear all scan history? Current scan results will be kept.', 'urlsniff' ), 'historyCleared' => __( 'Scan history cleared. Current results were kept.', 'urlsniff' ), 'startScan' => __( 'Start scan', 'urlsniff' ), 'preparing' => __( 'Preparing…', 'urlsniff' ), 'scanning' => __( 'Scanning…', 'urlsniff' ), 'fixesApplied' => __( 'Selected link fixes were processed.', 'urlsniff' ), 'fixesSelectionRequired' => __( 'Select broken links and enter a proposed replacement URL for each one.', 'urlsniff' ) ) ) );
+		wp_localize_script( 'urlsniff-admin', 'urlsniffConfig', array( 'ajaxUrl' => admin_url( 'admin-ajax.php' ), 'nonce' => wp_create_nonce( 'urlsniff_action' ), 'strings' => array( 'working' => __( 'Working…', 'urlsniff' ), 'waitingForScan' => __( 'Waiting for the current scan batch to finish before starting the new scan…', 'urlsniff' ), 'confirmUnlink' => __( 'The link will be removed while its text is kept.', 'urlsniff' ), 'confirmDelete' => __( 'This removes the result from UrlSniff; your post content will not change.', 'urlsniff' ), 'confirmScan' => __( 'This replaces the current scan queue.', 'urlsniff' ), 'confirmClearHistory' => __( 'Current scan results will be kept.', 'urlsniff' ), 'historyCleared' => __( 'Scan history cleared. Current results were kept.', 'urlsniff' ), 'searchFilter' => __( 'Search', 'urlsniff' ), 'statusFilter' => __( 'Status', 'urlsniff' ), 'startScan' => __( 'Start scan', 'urlsniff' ), 'preparing' => __( 'Preparing…', 'urlsniff' ), 'scanning' => __( 'Scanning…', 'urlsniff' ), 'fixesApplied' => __( 'Selected link fixes were processed.', 'urlsniff' ), 'fixesSelectionRequired' => __( 'Select broken links and enter a proposed replacement URL for each one.', 'urlsniff' ), 'rechecking' => __( 'Rechecking URL…', 'urlsniff' ), 'scanDialogTitle' => __( 'Start a new scan?', 'urlsniff' ), 'startNewScan' => __( 'Start new scan', 'urlsniff' ), 'clearHistoryDialogTitle' => __( 'Clear scan history?', 'urlsniff' ), 'clearHistoryAction' => __( 'Clear history', 'urlsniff' ), 'unlinkDialogTitle' => __( 'Remove this link?', 'urlsniff' ), 'unlinkAction' => __( 'Unlink', 'urlsniff' ), 'dismissDialogTitle' => __( 'Dismiss this result?', 'urlsniff' ), 'dismissAction' => __( 'Dismiss result', 'urlsniff' ), 'editUrlDialogTitle' => __( 'Edit URL', 'urlsniff' ), 'editUrlPrompt' => __( 'Enter a replacement HTTP or HTTPS URL:', 'urlsniff' ), 'replacementUrlLabel' => __( 'Replacement URL', 'urlsniff' ), 'saveUrl' => __( 'Save URL', 'urlsniff' ), 'cancelAction' => __( 'Cancel', 'urlsniff' ), 'invalidUrl' => __( 'Enter a valid HTTP or HTTPS URL.', 'urlsniff' ), 'dialogUnavailable' => __( 'This browser cannot open the UrlSniff action dialog.', 'urlsniff' ) ) ) );
 	}
 	private function authorize() {
 		check_ajax_referer( 'urlsniff_action', 'nonce' );
@@ -41,11 +41,28 @@ final class Admin {
 			wp_send_json_error( array( 'message' => __( 'You are not allowed to do that.', 'urlsniff' ) ), 403 );
 		}
 	}
+	private function send_action_error( $error, $status = 400 ) {
+		if ( is_wp_error( $error ) ) {
+			$code = $error->get_error_code();
+			if ( in_array( $code, array( 'urlsniff_scan_busy', 'urlsniff_scan_active' ), true ) ) {
+				$status = 409;
+			} elseif ( 'urlsniff_result_not_found' === $code ) {
+				$status = 404;
+			} elseif ( 'urlsniff_edit_forbidden' === $code ) {
+				$status = 403;
+			} elseif ( in_array( $code, array( 'urlsniff_result_cleanup_failed', 'urlsniff_result_delete_failed', 'urlsniff_recheck_save_failed' ), true ) ) {
+				$status = 500;
+			}
+			wp_send_json_error( array( 'message' => $error->get_error_message(), 'code' => $code ), $status );
+		}
+		wp_send_json_error( array( 'message' => __( 'The requested action could not be completed.', 'urlsniff' ) ), 500 );
+	}
 	public function start_scan() {
 		$this->authorize();
 		$state = Scanner::instance()->start();
 		if ( is_wp_error( $state ) ) {
-			wp_send_json_error( array( 'message' => $state->get_error_message(), 'code' => $state->get_error_code() ), 409 );
+			$status = in_array( $state->get_error_code(), array( 'urlsniff_scan_busy', 'urlsniff_scan_active' ), true ) ? 409 : 500;
+			wp_send_json_error( array( 'message' => $state->get_error_message(), 'code' => $state->get_error_code() ), $status );
 		}
 		$state['snapshot'] = $this->get_results_snapshot();
 		$state['history'] = $this->get_history_snapshot();
@@ -88,7 +105,7 @@ final class Admin {
 			$id = absint( $fix['id'] ?? 0 );
 			$url = esc_url_raw( $fix['url'], array( 'http', 'https' ) );
 			$parts = wp_parse_url( $url );
-			if ( ! $id || ! $url || ! is_array( $parts ) || empty( $parts['host'] ) || ! in_array( strtolower( $parts['scheme'] ?? '' ), array( 'http', 'https' ), true ) || isset( $seen[ $id ] ) ) {
+			if ( ! $id || ! $url || ! is_array( $parts ) || empty( $parts['host'] ) || isset( $parts['user'] ) || isset( $parts['pass'] ) || ! in_array( strtolower( $parts['scheme'] ?? '' ), array( 'http', 'https' ), true ) || isset( $seen[ $id ] ) ) {
 				wp_send_json_error( array( 'message' => __( 'One or more replacement URLs are invalid.', 'urlsniff' ) ), 400 );
 			}
 			$row = $this->get_result( $id );
@@ -227,43 +244,101 @@ final class Admin {
 		$table = Database::table_name();
 		return $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE id=%d", absint( $id ) ) );
 	}
+	private function posted_result_id() {
+		$value = wp_unslash( $_POST['id'] ?? '' );
+		if ( ! is_scalar( $value ) || ! preg_match( '/^[0-9]+$/D', (string) $value ) ) {
+			return 0;
+		}
+		return absint( $value );
+	}
 	public function recheck() {
 		$this->authorize();
-		$row = $this->get_result( $_POST['id'] ?? 0 );
-		if ( ! $row ) {
-			wp_send_json_error( array( 'message' => __( 'Result not found.', 'urlsniff' ) ), 404 );
+		$id = $this->posted_result_id();
+		if ( ! $id ) {
+			wp_send_json_error( array( 'message' => __( 'The result ID is invalid.', 'urlsniff' ) ), 400 );
 		}
-		wp_send_json_success( Scanner::instance()->recheck( $row ) );
+		$result = Scanner::instance()->when_idle(
+			function () use ( $id ) {
+				$row = $this->get_result( $id );
+				if ( ! $row ) {
+					return new \WP_Error( 'urlsniff_result_not_found', __( 'Result not found.', 'urlsniff' ) );
+				}
+				return Scanner::instance()->recheck( $row );
+			}
+		);
+		if ( is_wp_error( $result ) ) {
+			$this->send_action_error( $result, 500 );
+		}
+		wp_send_json_success( $result );
 	}
 	public function unlink() {
 		$this->authorize();
-		$row = $this->get_result( $_POST['id'] ?? 0 );
-		if ( ! $row || ! current_user_can( 'edit_post', $row->post_id ) ) {
-			wp_send_json_error( array( 'message' => __( 'Content is unavailable or you cannot edit it.', 'urlsniff' ) ), 403 );
+		$id = $this->posted_result_id();
+		if ( ! $id ) {
+			wp_send_json_error( array( 'message' => __( 'The result ID is invalid.', 'urlsniff' ) ), 400 );
 		}
-		if ( 'image' === $row->link_type ) {
-			wp_send_json_error( array( 'message' => __( 'Image removal is not supported from this screen.', 'urlsniff' ) ), 400 );
+		$result = Scanner::instance()->when_idle(
+			function () use ( $id ) {
+				$row = $this->get_result( $id );
+				if ( ! $row ) {
+					return new \WP_Error( 'urlsniff_result_not_found', __( 'Result not found.', 'urlsniff' ) );
+				}
+				if ( ! current_user_can( 'edit_post', $row->post_id ) ) {
+					return new \WP_Error( 'urlsniff_edit_forbidden', __( 'You cannot edit this content.', 'urlsniff' ) );
+				}
+				if ( 'image' === $row->link_type ) {
+					return new \WP_Error( 'urlsniff_image_unlink_unsupported', __( 'Image removal is not supported from this screen.', 'urlsniff' ) );
+				}
+				$updated = $this->update_content_url( $row, '', true );
+				if ( is_wp_error( $updated ) ) {
+					return $updated;
+				}
+				if ( ! $this->delete_row( $row->id ) ) {
+					return new \WP_Error( 'urlsniff_result_cleanup_failed', __( 'The link was removed, but its result could not be cleared.', 'urlsniff' ) );
+				}
+				return array( 'message' => __( 'Link removed.', 'urlsniff' ) );
+			}
+		);
+		if ( is_wp_error( $result ) ) {
+			$this->send_action_error( $result );
 		}
-		$updated = $this->update_content_url( $row, '', true );
-		if ( is_wp_error( $updated ) ) {
-			wp_send_json_error( array( 'message' => $updated->get_error_message() ), 400 );
-		}
-		$this->delete_row( $row->id );
-		wp_send_json_success( array( 'message' => __( 'Link removed.', 'urlsniff' ) ) );
+		wp_send_json_success( $result );
 	}
 	public function edit_url() {
 		$this->authorize();
-		$row = $this->get_result( $_POST['id'] ?? 0 );
-		$url = esc_url_raw( wp_unslash( $_POST['url'] ?? '' ), array( 'http', 'https' ) );
-		if ( ! $row || ! $url || ! current_user_can( 'edit_post', $row->post_id ) ) {
-			wp_send_json_error( array( 'message' => __( 'Invalid URL or insufficient permissions.', 'urlsniff' ) ), 400 );
+		$id = $this->posted_result_id();
+		$raw_url = wp_unslash( $_POST['url'] ?? '' );
+		if ( ! $id || ! is_string( $raw_url ) ) {
+			wp_send_json_error( array( 'message' => __( 'Invalid result ID or URL.', 'urlsniff' ) ), 400 );
 		}
-		$updated = $this->update_content_url( $row, $url, false );
-		if ( is_wp_error( $updated ) ) {
-			wp_send_json_error( array( 'message' => $updated->get_error_message() ), 400 );
+		$url = esc_url_raw( $raw_url, array( 'http', 'https' ) );
+		$parts = wp_parse_url( $url );
+		if ( ! $url || ! is_array( $parts ) || empty( $parts['host'] ) || isset( $parts['user'] ) || isset( $parts['pass'] ) || ! in_array( strtolower( $parts['scheme'] ?? '' ), array( 'http', 'https' ), true ) ) {
+			wp_send_json_error( array( 'message' => __( 'Enter a valid HTTP or HTTPS URL without embedded credentials.', 'urlsniff' ) ), 400 );
 		}
-		$this->delete_row( $row->id );
-		wp_send_json_success( array( 'message' => __( 'Content updated. The new URL will be checked on the next scan.', 'urlsniff' ), 'url' => $url ) );
+		$result = Scanner::instance()->when_idle(
+			function () use ( $id, $url ) {
+				$row = $this->get_result( $id );
+				if ( ! $row ) {
+					return new \WP_Error( 'urlsniff_result_not_found', __( 'Result not found.', 'urlsniff' ) );
+				}
+				if ( ! current_user_can( 'edit_post', $row->post_id ) ) {
+					return new \WP_Error( 'urlsniff_edit_forbidden', __( 'You cannot edit this content.', 'urlsniff' ) );
+				}
+				$updated = $this->update_content_url( $row, $url, false );
+				if ( is_wp_error( $updated ) ) {
+					return $updated;
+				}
+				if ( ! $this->delete_row( $row->id ) ) {
+					return new \WP_Error( 'urlsniff_result_cleanup_failed', __( 'The content was updated, but its result could not be cleared.', 'urlsniff' ) );
+				}
+				return array( 'message' => __( 'Content updated. The new URL will be checked on the next scan.', 'urlsniff' ), 'url' => $url );
+			}
+		);
+		if ( is_wp_error( $result ) ) {
+			$this->send_action_error( $result );
+		}
+		wp_send_json_success( $result );
 	}
 	private function update_content_url( $row, $new_url, $unlink ) {
 		$post = get_post( $row->post_id );
@@ -300,15 +375,30 @@ final class Admin {
 	}
 	private function delete_row( $id ) {
 		global $wpdb;
-		return false !== $wpdb->delete( Database::table_name(), array( 'id' => absint( $id ) ), array( '%d' ) );
+		$deleted = $wpdb->delete( Database::table_name(), array( 'id' => absint( $id ) ), array( '%d' ) );
+		return false !== $deleted && 0 < $deleted;
 	}
 	public function delete_result() {
 		$this->authorize();
-		$row = $this->get_result( $_POST['id'] ?? 0 );
-		if ( ! $row ) {
-			wp_send_json_error( array( 'message' => __( 'Result not found.', 'urlsniff' ) ), 404 );
+		$id = $this->posted_result_id();
+		if ( ! $id ) {
+			wp_send_json_error( array( 'message' => __( 'The result ID is invalid.', 'urlsniff' ) ), 400 );
 		}
-		$this->delete_row( $row->id );
+		$result = Scanner::instance()->when_idle(
+			function () use ( $id ) {
+				$row = $this->get_result( $id );
+				if ( ! $row ) {
+					return new \WP_Error( 'urlsniff_result_not_found', __( 'Result not found.', 'urlsniff' ) );
+				}
+				if ( ! $this->delete_row( $row->id ) ) {
+					return new \WP_Error( 'urlsniff_result_delete_failed', __( 'The result could not be removed.', 'urlsniff' ) );
+				}
+				return true;
+			}
+		);
+		if ( is_wp_error( $result ) ) {
+			$this->send_action_error( $result, 500 );
+		}
 		wp_send_json_success();
 	}
 	public function render() {
@@ -339,7 +429,7 @@ final class Admin {
 		$rows = $wpdb->get_results( $wpdb->prepare( $query, $query_args ) );
 		$all_results_total = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$table}" );
 		$progress = Scanner::instance()->get_progress();
-		$show_progress = $progress['active'] || in_array( $progress['status'], array( 'completed', 'interrupted' ), true );
+		$show_progress = $progress['active'];
 		$history = $this->get_history_snapshot();
 		$schedule_error = sanitize_text_field( get_option( 'urlsniff_schedule_error', '' ) );
 		$result_counts = array_fill_keys( array( 'ok', 'broken', 'error', 'blocked', 'redirect_error' ), 0 );
@@ -359,20 +449,33 @@ final class Admin {
 		);
 		$progress_label = $progress_labels[ $progress['status'] ] ?? $progress_labels['ready'];
 		$export_url = wp_nonce_url( admin_url( 'admin-post.php?action=urlsniff_export' ), 'urlsniff_export' );
+		$active_filters = array();
+		if ( '' !== $search ) {
+			$active_filters[] = sprintf( __( 'Search: %s', 'urlsniff' ), $search );
+		}
+		if ( in_array( $status, array( 'ok', 'broken', 'error', 'blocked', 'redirect_error' ), true ) ) {
+			$active_filters[] = sprintf( __( 'Status: %s', 'urlsniff' ), ucfirst( str_replace( '_', ' ', $status ) ) );
+		}
+		$result_count_label = sprintf( __( '%1$d results · %2$d broken', 'urlsniff' ), $total, $result_counts['broken'] );
+		if ( $active_filters ) {
+			$result_count_label .= ' · ' . implode( ' · ', $active_filters );
+		}
 		?>
 		<div class="wrap urlsniff-wrap">
 			<?php if ( $schedule_error ) : ?><div class="notice notice-error"><p><?php echo esc_html( $schedule_error ); ?></p></div><?php endif; ?>
-			<header class="urlsniff-header"><div><p class="urlsniff-eyebrow"><?php esc_html_e( 'UrlSniff', 'urlsniff' ); ?></p><h1><?php esc_html_e( 'UrlSniff Link Audit', 'urlsniff' ); ?></h1><p><?php esc_html_e( 'Find and resolve broken links and images across your published content.', 'urlsniff' ); ?></p></div><div class="urlsniff-header-actions"><a class="button" href="mailto:hello.codedbyabdullah@gmail.com"><?php esc_html_e( 'Email support · hello.codedbyabdullah@gmail.com', 'urlsniff' ); ?></a><button type="button" class="button button-primary urlsniff-start" <?php disabled( $progress['active'] ); ?> aria-busy="<?php echo $progress['active'] ? 'true' : 'false'; ?>"><?php echo esc_html( $progress['active'] ? ( 'preparing' === $progress['status'] ? __( 'Preparing…', 'urlsniff' ) : __( 'Scanning…', 'urlsniff' ) ) : __( 'Start scan', 'urlsniff' ) ); ?></button></div></header>
+			<header class="urlsniff-header"><div><p class="urlsniff-eyebrow"><?php esc_html_e( 'UrlSniff · By Muhammad Abdullah', 'urlsniff' ); ?></p><h1><?php esc_html_e( 'UrlSniff - Broken Link Auditor', 'urlsniff' ); ?></h1><p><?php esc_html_e( 'Find and resolve broken links and images across your published content.', 'urlsniff' ); ?></p></div><div class="urlsniff-header-actions"><a class="button" href="mailto:hello.codedbyabdullah@gmail.com"><?php esc_html_e( 'Email support', 'urlsniff' ); ?></a><button type="button" class="button button-primary urlsniff-start" <?php disabled( $progress['active'] ); ?> aria-busy="<?php echo $progress['active'] ? 'true' : 'false'; ?>"><?php echo esc_html( $progress['active'] ? ( 'preparing' === $progress['status'] ? __( 'Preparing…', 'urlsniff' ) : __( 'Scanning…', 'urlsniff' ) ) : __( 'Start scan', 'urlsniff' ) ); ?></button></div></header>
 			<section class="urlsniff-progress" aria-live="polite" <?php if ( ! $show_progress ) : ?>hidden<?php endif; ?>><div><strong><?php esc_html_e( 'Scan status', 'urlsniff' ); ?></strong><span class="urlsniff-progress-label"><?php echo esc_html( $progress_label ); ?></span></div><progress max="100" value="<?php echo esc_attr( null === $progress['percent'] ? 0 : $progress['percent'] ); ?>" aria-label="<?php esc_attr_e( 'Completed posts', 'urlsniff' ); ?>" <?php if ( 0 === $progress['total'] ) : ?>hidden<?php endif; ?>></progress></section>
-			<section class="urlsniff-results" <?php if ( 0 === $all_results_total ) : ?>hidden<?php endif; ?>><h2><?php esc_html_e( 'Latest scan results', 'urlsniff' ); ?></h2>
-			<div class="urlsniff-toolbar"><form method="get"><input type="hidden" name="page" value="urlsniff"><label class="screen-reader-text" for="urlsniff-search"><?php esc_html_e( 'Search results', 'urlsniff' ); ?></label><input id="urlsniff-search" type="search" name="s" value="<?php echo esc_attr( $search ); ?>" placeholder="<?php esc_attr_e( 'Search URLs or content…', 'urlsniff' ); ?>"><select name="status" aria-label="<?php esc_attr_e( 'Filter by status', 'urlsniff' ); ?>"><option value=""><?php esc_html_e( 'All statuses', 'urlsniff' ); ?></option><?php foreach ( array( 'broken', 'ok', 'error', 'blocked', 'redirect_error' ) as $option ) : ?><option value="<?php echo esc_attr( $option ); ?>" <?php selected( $status, $option ); ?>><?php echo esc_html( ucfirst( str_replace( '_', ' ', $option ) ) ); ?></option><?php endforeach; ?></select><button class="button"><?php esc_html_e( 'Filter', 'urlsniff' ); ?></button></form><span class="urlsniff-result-count" aria-live="polite"><?php echo esc_html( sprintf( __( '%1$d results · %2$d broken', 'urlsniff' ), $total, $result_counts['broken'] ) ); ?></span><button type="button" class="button urlsniff-review-fixes" disabled><?php esc_html_e( 'Preview selected fixes', 'urlsniff' ); ?></button><a class="button urlsniff-export" data-urlsniff-href="<?php echo esc_url( $export_url ); ?>" <?php if ( $progress['active'] ) : ?>aria-disabled="true" tabindex="-1"<?php else : ?>href="<?php echo esc_url( $export_url ); ?>"<?php endif; ?>><?php esc_html_e( 'Export CSV', 'urlsniff' ); ?></a></div>
-			<div class="urlsniff-table-wrap"><table class="widefat striped urlsniff-table"><thead><tr><th><input type="checkbox" class="urlsniff-select-all" aria-label="<?php esc_attr_e( 'Select all broken links on this page', 'urlsniff' ); ?>" <?php disabled( $progress['active'] ); ?>></th><th><?php esc_html_e( 'URL', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Content', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Type', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Result', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Checked', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Proposed replacement', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Actions', 'urlsniff' ); ?></th></tr></thead><tbody>
-			<?php if ( $rows ) : foreach ( $rows as $row ) : $fixable = 'broken' === $row->status && 'link' === $row->link_type && current_user_can( 'edit_post', $row->post_id ); ?><tr data-result-id="<?php echo esc_attr( $row->id ); ?>"><td><?php if ( $fixable ) : ?><input type="checkbox" class="urlsniff-select-fix" aria-label="<?php echo esc_attr( sprintf( __( 'Select broken link %s', 'urlsniff' ), $row->url ) ); ?>" <?php disabled( $progress['active'] ); ?>><?php endif; ?></td><td><a class="urlsniff-url" href="<?php echo esc_url( $row->url ); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html( $row->url ); ?></a><?php if ( $row->final_url && $row->final_url !== $row->url ) : ?><small><?php esc_html_e( 'Redirects to', 'urlsniff' ); ?> <?php echo esc_html( $row->final_url ); ?></small><?php endif; ?></td><td><?php if ( $row->post_title ) : ?><a href="<?php echo esc_url( get_edit_post_link( $row->post_id ) ); ?>"><?php echo esc_html( $row->post_title ); ?></a><?php else : esc_html_e( 'Content removed', 'urlsniff' ); endif; ?></td><td><?php echo esc_html( ucfirst( $row->link_type ) ); ?></td><td><span class="urlsniff-badge urlsniff-status-<?php echo esc_attr( $row->status ); ?>"><?php echo esc_html( $row->status_code ? $row->status_code . ' · ' . ucfirst( str_replace( '_', ' ', $row->status ) ) : ucfirst( $row->status ) ); ?></span><?php if ( $row->error ) : ?><small><?php echo esc_html( $row->error ); ?></small><?php endif; ?></td><td><?php echo $row->checked_at ? esc_html( get_date_from_gmt( $row->checked_at, 'M j, Y H:i' ) ) : '—'; ?></td><td><?php if ( $fixable ) : ?><input type="url" class="urlsniff-fix-url" placeholder="<?php esc_attr_e( 'Enter a replacement URL', 'urlsniff' ); ?>" aria-label="<?php echo esc_attr( sprintf( __( 'Proposed replacement for %s', 'urlsniff' ), $row->url ) ); ?>" <?php disabled( $progress['active'] ); ?>><?php endif; ?></td><td class="urlsniff-actions"><button type="button" class="button-link urlsniff-recheck"><?php esc_html_e( 'Recheck', 'urlsniff' ); ?></button><?php if ( 'link' === $row->link_type ) : ?><button type="button" class="button-link urlsniff-edit"><?php esc_html_e( 'Edit URL', 'urlsniff' ); ?></button><button type="button" class="button-link urlsniff-unlink"><?php esc_html_e( 'Unlink', 'urlsniff' ); ?></button><?php endif; ?><button type="button" class="button-link-delete urlsniff-delete"><?php esc_html_e( 'Dismiss', 'urlsniff' ); ?></button></td></tr><?php endforeach; else : ?><tr><td colspan="8" class="urlsniff-empty"><?php esc_html_e( 'No results match your filters. Start a scan to audit your content.', 'urlsniff' ); ?></td></tr><?php endif; ?>
+			<section class="urlsniff-results" data-result-count="<?php echo esc_attr( $all_results_total ); ?>" <?php if ( 0 === $all_results_total ) : ?>hidden<?php endif; ?>><h2><?php esc_html_e( 'Latest scan results', 'urlsniff' ); ?></h2>
+			<p class="urlsniff-context-help"><?php esc_html_e( 'On desktop, right-click a row or focus it and press Shift+F10 for actions. On mobile, use the buttons in each result card.', 'urlsniff' ); ?></p>
+			<div class="urlsniff-toolbar"><form method="get"><input type="hidden" name="page" value="urlsniff"><label class="screen-reader-text" for="urlsniff-search"><?php esc_html_e( 'Search results', 'urlsniff' ); ?></label><input id="urlsniff-search" type="search" name="s" value="<?php echo esc_attr( $search ); ?>" placeholder="<?php esc_attr_e( 'Search URLs or content…', 'urlsniff' ); ?>"><select name="status" aria-label="<?php esc_attr_e( 'Filter by status', 'urlsniff' ); ?>"><option value=""><?php esc_html_e( 'All statuses', 'urlsniff' ); ?></option><?php foreach ( array( 'broken', 'ok', 'error', 'blocked', 'redirect_error' ) as $option ) : ?><option value="<?php echo esc_attr( $option ); ?>" <?php selected( $status, $option ); ?>><?php echo esc_html( ucfirst( str_replace( '_', ' ', $option ) ) ); ?></option><?php endforeach; ?></select><button class="button"><?php esc_html_e( 'Filter', 'urlsniff' ); ?></button><span class="urlsniff-result-count" aria-live="polite"><?php echo esc_html( $result_count_label ); ?></span></form><button type="button" class="button urlsniff-review-fixes" disabled><?php esc_html_e( 'Preview selected fixes', 'urlsniff' ); ?></button><a class="button urlsniff-export" data-urlsniff-href="<?php echo esc_url( $export_url ); ?>" <?php if ( $progress['active'] ) : ?>aria-disabled="true" tabindex="-1"<?php else : ?>href="<?php echo esc_url( $export_url ); ?>"<?php endif; ?>><?php esc_html_e( 'Export CSV', 'urlsniff' ); ?></a></div>
+			<div class="urlsniff-table-wrap"><table class="widefat striped urlsniff-table"><thead><tr><th><input type="checkbox" class="urlsniff-select-all" aria-label="<?php esc_attr_e( 'Select all broken links on this page', 'urlsniff' ); ?>" <?php disabled( $progress['active'] ); ?>></th><th><?php esc_html_e( 'URL', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Content', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Type', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Result', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Replacement URL', 'urlsniff' ); ?></th></tr></thead><tbody>
+			<?php if ( $rows ) : foreach ( $rows as $row ) : $fixable = 'broken' === $row->status && 'link' === $row->link_type && current_user_can( 'edit_post', $row->post_id ); ?><tr data-result-id="<?php echo esc_attr( $row->id ); ?>" data-link-type="<?php echo esc_attr( $row->link_type ); ?>"><td><?php if ( $fixable ) : ?><input type="checkbox" class="urlsniff-select-fix" aria-label="<?php echo esc_attr( sprintf( __( 'Select broken link %s', 'urlsniff' ), $row->url ) ); ?>" <?php disabled( $progress['active'] ); ?>><?php endif; ?></td><td><a class="urlsniff-url" href="<?php echo esc_url( $row->url ); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html( $row->url ); ?></a><?php if ( $row->final_url && $row->final_url !== $row->url ) : ?><small><?php esc_html_e( 'Redirects to', 'urlsniff' ); ?> <?php echo esc_html( $row->final_url ); ?></small><?php endif; ?></td><td><?php if ( $row->post_title ) : ?><a href="<?php echo esc_url( get_edit_post_link( $row->post_id ) ); ?>"><?php echo esc_html( $row->post_title ); ?></a><?php else : esc_html_e( 'Content removed', 'urlsniff' ); endif; ?></td><td><?php echo esc_html( ucfirst( $row->link_type ) ); ?></td><td><span class="urlsniff-badge urlsniff-status-<?php echo esc_attr( $row->status ); ?>"><?php echo esc_html( $row->status_code ? $row->status_code . ' · ' . ucfirst( str_replace( '_', ' ', $row->status ) ) : ucfirst( $row->status ) ); ?></span><?php if ( $row->error ) : ?><small><?php echo esc_html( $row->error ); ?></small><?php endif; ?></td><td><?php if ( $fixable ) : ?><input type="url" class="urlsniff-fix-url" placeholder="<?php esc_attr_e( 'Enter a replacement URL', 'urlsniff' ); ?>" aria-label="<?php echo esc_attr( sprintf( __( 'Replacement URL for %s', 'urlsniff' ), $row->url ) ); ?>" <?php disabled( $progress['active'] ); ?>><?php endif; ?></td><td class="urlsniff-mobile-actions"><div class="urlsniff-mobile-action-buttons"><button type="button" class="button button-small urlsniff-mobile-action urlsniff-action-recheck urlsniff-recheck"><?php esc_html_e( 'Recheck', 'urlsniff' ); ?></button><?php if ( 'link' === $row->link_type ) : ?><button type="button" class="button button-small urlsniff-mobile-action urlsniff-action-edit urlsniff-edit"><?php esc_html_e( 'Edit URL', 'urlsniff' ); ?></button><button type="button" class="button button-small urlsniff-mobile-action urlsniff-action-unlink urlsniff-unlink"><?php esc_html_e( 'Unlink', 'urlsniff' ); ?></button><?php endif; ?><button type="button" class="button button-small urlsniff-mobile-action urlsniff-action-dismiss urlsniff-delete"><?php esc_html_e( 'Dismiss', 'urlsniff' ); ?></button></div></td></tr><?php endforeach; else : ?><tr><td colspan="6" class="urlsniff-empty"><?php esc_html_e( 'No results match your filters. Start a scan to audit your content.', 'urlsniff' ); ?></td></tr><?php endif; ?>
 			</tbody></table></div>
 			<?php $pages = (int) ceil( $total / $per_page ); if ( $pages > 1 ) : ?><div class="tablenav urlsniff-pagination"><div class="tablenav-pages"><?php echo wp_kses_post( paginate_links( array( 'base' => add_query_arg( 'paged', '%#%' ), 'format' => '', 'current' => $page, 'total' => $pages ) ) ); ?></div></div><?php else : ?><div class="tablenav urlsniff-pagination"></div><?php endif; ?>
 			<p class="urlsniff-footnote"><?php echo esc_html( sprintf( __( '%d results · Checks run from your server. External sites receive standard HTTP requests; no audit data leaves this site.', 'urlsniff' ), $total ) ); ?></p></section>
-			<section class="urlsniff-history"><div class="urlsniff-history-heading"><h2><?php esc_html_e( 'Scan history', 'urlsniff' ); ?></h2><button type="button" class="button urlsniff-clear-history" <?php disabled( $progress['active'] ); ?>><?php esc_html_e( 'Clear History', 'urlsniff' ); ?></button></div><div class="urlsniff-table-wrap"><table class="widefat striped urlsniff-table"><thead><tr><th><?php esc_html_e( 'Completed', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Status', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Posts', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Results', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Broken', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Change', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Errors', 'urlsniff' ); ?></th></tr></thead><tbody class="urlsniff-history-body"><?php foreach ( $history as $index => $scan ) : $older_scan = $history[ $index + 1 ] ?? null; $change = $older_scan ? sprintf( '%+d', $scan['broken_count'] - $older_scan['broken_count'] ) : '—'; ?><tr><td><?php echo esc_html( $scan['finished_at'] ); ?></td><td><?php echo esc_html( ucfirst( $scan['status'] ) ); ?></td><td><?php echo esc_html( $scan['completed_posts'] . ' / ' . $scan['total_posts'] ); ?></td><td><?php echo esc_html( $scan['result_count'] ); ?></td><td><?php echo esc_html( $scan['broken_count'] ); ?></td><td><?php echo esc_html( $change ); ?></td><td><?php echo esc_html( $scan['error_count'] ); ?></td></tr><?php endforeach; if ( empty( $history ) ) : ?><tr><td colspan="7" class="urlsniff-empty"><?php esc_html_e( 'Completed scans will appear here.', 'urlsniff' ); ?></td></tr><?php endif; ?></tbody></table></div><p class="urlsniff-footnote"><?php esc_html_e( 'Scan summaries are retained until cleared; historical URLs are not stored.', 'urlsniff' ); ?></p></section>
+			<section class="urlsniff-history"><div class="urlsniff-history-heading"><h2><?php esc_html_e( 'Scan history', 'urlsniff' ); ?></h2><button type="button" class="button urlsniff-clear-history" data-history-count="<?php echo esc_attr( count( $history ) ); ?>" <?php disabled( $progress['active'] || empty( $history ) ); ?>><?php esc_html_e( 'Clear History', 'urlsniff' ); ?></button></div><div class="urlsniff-table-wrap"><table class="widefat striped urlsniff-table"><thead><tr><th><?php esc_html_e( 'Completed', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Status', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Posts', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Results', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Broken', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Change', 'urlsniff' ); ?></th><th><?php esc_html_e( 'Errors', 'urlsniff' ); ?></th></tr></thead><tbody class="urlsniff-history-body"><?php foreach ( $history as $index => $scan ) : $older_scan = $history[ $index + 1 ] ?? null; $change = $older_scan ? sprintf( '%+d', $scan['broken_count'] - $older_scan['broken_count'] ) : '—'; ?><tr><td><?php echo esc_html( $scan['finished_at'] ); ?></td><td><?php echo esc_html( ucfirst( $scan['status'] ) ); ?></td><td><?php echo esc_html( $scan['completed_posts'] . ' / ' . $scan['total_posts'] ); ?></td><td><?php echo esc_html( $scan['result_count'] ); ?></td><td><?php echo esc_html( $scan['broken_count'] ); ?></td><td><?php echo esc_html( $change ); ?></td><td><?php echo esc_html( $scan['error_count'] ); ?></td></tr><?php endforeach; if ( empty( $history ) ) : ?><tr><td colspan="7" class="urlsniff-empty"><?php esc_html_e( 'Completed scans will appear here.', 'urlsniff' ); ?></td></tr><?php endif; ?></tbody></table></div><p class="urlsniff-footnote"><?php esc_html_e( 'Scan summaries are retained until cleared; historical URLs are not stored.', 'urlsniff' ); ?></p></section>
 			<dialog class="urlsniff-fix-dialog" aria-labelledby="urlsniff-fix-title"><h2 id="urlsniff-fix-title"><?php esc_html_e( 'Review proposed link fixes', 'urlsniff' ); ?></h2><p><?php esc_html_e( 'Review each replacement. Content changes only after you apply these fixes.', 'urlsniff' ); ?></p><ol class="urlsniff-fix-preview"></ol><div class="urlsniff-dialog-actions"><button type="button" class="button urlsniff-cancel-fixes"><?php esc_html_e( 'Cancel', 'urlsniff' ); ?></button><button type="button" class="button button-primary urlsniff-apply-fixes"><?php esc_html_e( 'Apply reviewed fixes', 'urlsniff' ); ?></button></div></dialog>
+			<dialog class="urlsniff-action-dialog" aria-labelledby="urlsniff-action-dialog-title" aria-describedby="urlsniff-action-dialog-message"><h2 id="urlsniff-action-dialog-title"></h2><p id="urlsniff-action-dialog-message"></p><label class="urlsniff-action-dialog-label" for="urlsniff-action-dialog-input" hidden></label><input id="urlsniff-action-dialog-input" class="urlsniff-action-dialog-input" type="url" autocomplete="url" hidden><p class="urlsniff-action-dialog-error" role="alert" hidden></p><div class="urlsniff-dialog-actions"><button type="button" class="button urlsniff-action-dialog-cancel"><?php esc_html_e( 'Cancel', 'urlsniff' ); ?></button><button type="button" class="button button-primary urlsniff-action-dialog-confirm"><?php esc_html_e( 'Confirm', 'urlsniff' ); ?></button></div></dialog>
 		</div>
 		<?php
 	}

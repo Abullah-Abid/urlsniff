@@ -10,6 +10,11 @@
 	let refreshSequence = 0;
 	let retryDelay = 5000;
 	let pendingFixes = [];
+	let hasHistory = Number(document.querySelector('.urlsniff-clear-history')?.dataset.historyCount || 0) > 0;
+	let actionMenu = null;
+	let menuReturnRow = null;
+	let actionDialogOpen = false;
+	const recheckingIds = new Set();
 	const request = async (action, values = {}) => {
 		const body = new URLSearchParams({ action: 'urlsniff_' + action, nonce: config.nonce, ...values });
 		const response = await fetch(config.ajaxUrl, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body });
@@ -39,7 +44,7 @@
 			else startButton.removeAttribute('aria-busy');
 		}
 		const clearButton = document.querySelector('.urlsniff-clear-history');
-		if (clearButton) clearButton.disabled = busy;
+		if (clearButton) clearButton.disabled = busy || !hasHistory;
 		document.querySelectorAll('.urlsniff-select-all,.urlsniff-select-fix,.urlsniff-fix-url').forEach((control) => { control.disabled = busy; });
 		const reviewButton = document.querySelector('.urlsniff-review-fixes');
 		if (reviewButton) {
@@ -71,7 +76,7 @@
 		if (!label) return;
 		scanActive = Boolean(state.active);
 		scanStatus = state.status || 'ready';
-		if (section) section.hidden = !(scanActive || ['completed', 'interrupted'].includes(scanStatus));
+		if (section) section.hidden = !scanActive;
 		updateControls();
 		const total = Number(state.total) || 0;
 		const done = Number(state.done) || 0;
@@ -111,7 +116,109 @@
 			return ['http:', 'https:'].includes(url.protocol) ? url.href : '';
 		} catch (error) { return ''; }
 	};
-	const selectedFixes = () => [...document.querySelectorAll('.urlsniff-select-fix:checked')].map((checkbox) => {
+	const showActionDialog = (options) => new Promise((resolve, reject) => {
+		const dialog = document.querySelector('.urlsniff-action-dialog');
+		if (!dialog || typeof dialog.showModal !== 'function') {
+			reject(new Error(config.strings.dialogUnavailable));
+			return;
+		}
+		if (dialog.open || actionDialogOpen) {
+			reject(new Error(config.strings.dialogUnavailable));
+			return;
+		}
+		const title = dialog.querySelector('#urlsniff-action-dialog-title');
+		const message = dialog.querySelector('#urlsniff-action-dialog-message');
+		const label = dialog.querySelector('.urlsniff-action-dialog-label');
+		const input = dialog.querySelector('.urlsniff-action-dialog-input');
+		const error = dialog.querySelector('.urlsniff-action-dialog-error');
+		const cancelButton = dialog.querySelector('.urlsniff-action-dialog-cancel');
+		const confirmButton = dialog.querySelector('.urlsniff-action-dialog-confirm');
+		const hasInput = Object.prototype.hasOwnProperty.call(options, 'value');
+		if (!title || !message || !label || !input || !error || !cancelButton || !confirmButton) {
+			reject(new Error(config.strings.dialogUnavailable));
+			return;
+		}
+		title.textContent = options.title;
+		message.textContent = options.message;
+		label.textContent = options.inputLabel || '';
+		label.hidden = !hasInput;
+		input.hidden = !hasInput;
+		input.value = hasInput ? options.value : '';
+		input.setAttribute('aria-invalid', 'false');
+		error.textContent = '';
+		error.hidden = true;
+		cancelButton.textContent = config.strings.cancelAction;
+		confirmButton.textContent = options.confirmLabel;
+		confirmButton.classList.toggle('urlsniff-dialog-danger', Boolean(options.danger));
+		cancelButton.onclick = () => dialog.close('cancel');
+		confirmButton.onclick = () => {
+			if (hasInput) {
+				const value = safeUrl(input.value.trim());
+				if (!value) {
+					error.textContent = config.strings.invalidUrl;
+					error.hidden = false;
+					input.setAttribute('aria-invalid', 'true');
+					input.focus();
+					return;
+				}
+				input.value = value;
+			}
+			dialog.close('confirm');
+		};
+		input.onkeydown = (event) => {
+			if (hasInput && event.key === 'Enter') {
+				event.preventDefault();
+				confirmButton.click();
+			}
+		};
+		dialog.returnValue = 'cancel';
+		try {
+			dialog.showModal();
+		} catch (error) {
+			reject(error);
+			return;
+		}
+		actionDialogOpen = true;
+		dialog.addEventListener('close', () => {
+			actionDialogOpen = false;
+			resolve({ confirmed: dialog.returnValue === 'confirm', value: input.value.trim() });
+		}, { once: true });
+		if (hasInput) {
+			input.focus();
+			input.select();
+		} else {
+			cancelButton.focus();
+		}
+	});
+	const rowFor = (element) => {
+		const menu = element.closest('.urlsniff-action-menu');
+		if (menu) return [...document.querySelectorAll('.urlsniff-results tbody tr[data-result-id]')].find((item) => item.dataset.resultId === menu.dataset.resultId) || null;
+		return element.closest('[data-result-id]');
+	};
+	const setRowRechecking = (row, rechecking) => {
+		if (rechecking) {
+			if (row.classList.contains('urlsniff-row-rechecking')) return;
+			recheckingIds.add(row.dataset.resultId);
+			row.classList.add('urlsniff-row-rechecking');
+			row.setAttribute('aria-disabled', 'true');
+			[...row.cells].forEach((cell) => { cell.hidden = true; });
+			const status = document.createElement('td');
+			status.className = 'urlsniff-recheck-status';
+			status.colSpan = 6;
+			status.setAttribute('role', 'status');
+			status.textContent = config.strings.rechecking;
+			row.append(status);
+			row.setAttribute('aria-busy', 'true');
+			return;
+		}
+		row.querySelector('.urlsniff-recheck-status')?.remove();
+		[...row.cells].forEach((cell) => { cell.hidden = false; });
+		row.classList.remove('urlsniff-row-rechecking');
+		row.removeAttribute('aria-busy');
+		row.removeAttribute('aria-disabled');
+		recheckingIds.delete(row.dataset.resultId);
+	};
+	const selectedFixes = () => [...document.querySelectorAll('.urlsniff-select-fix:checked')].filter((checkbox) => !checkbox.closest('tr')?.classList.contains('urlsniff-row-rechecking')).map((checkbox) => {
 		const row = rowFor(checkbox);
 		const input = row?.querySelector('.urlsniff-fix-url');
 		const url = safeUrl(input?.value.trim() || '');
@@ -124,18 +231,83 @@
 		button.textContent = label;
 		return button;
 	};
+	const addRowActions = (container, linkType, surface) => {
+		const addAction = (label, action, type) => {
+			const button = makeButton(label, `button button-small urlsniff-${surface}-action urlsniff-action-${type} urlsniff-${action}`);
+			if (surface === 'menu') button.setAttribute('role', 'menuitem');
+			container.append(button);
+		};
+		addAction('Recheck', 'recheck', 'recheck');
+		if (linkType === 'link') {
+			addAction('Edit URL', 'edit', 'edit');
+			addAction('Unlink', 'unlink', 'unlink');
+		}
+		addAction('Dismiss', 'delete', 'dismiss');
+	};
+	const closeActionMenu = (restoreFocus = false) => {
+		if (!actionMenu || actionMenu.hidden) return;
+		actionMenu.hidden = true;
+		actionMenu.removeAttribute('data-result-id');
+		if (restoreFocus && menuReturnRow?.isConnected) menuReturnRow.focus();
+		menuReturnRow = null;
+	};
+	const getActionMenu = () => {
+		if (actionMenu) return actionMenu;
+		actionMenu = document.createElement('div');
+		actionMenu.className = 'urlsniff-action-menu';
+		actionMenu.setAttribute('role', 'menu');
+		actionMenu.setAttribute('aria-label', 'Result actions');
+		actionMenu.hidden = true;
+		document.querySelector('.urlsniff-results')?.append(actionMenu);
+		actionMenu.addEventListener('keydown', (event) => {
+			const items = [...actionMenu.querySelectorAll('[role="menuitem"]')];
+			const current = items.indexOf(document.activeElement);
+			let next = current;
+			if (event.key === 'ArrowDown') next = (current + 1) % items.length;
+			else if (event.key === 'ArrowUp') next = (current - 1 + items.length) % items.length;
+			else if (event.key === 'Home') next = 0;
+			else if (event.key === 'End') next = items.length - 1;
+			else if (event.key === 'Tab') { closeActionMenu(false); return; }
+			else return;
+			event.preventDefault();
+			items[next]?.focus();
+		});
+		return actionMenu;
+	};
+	const openActionMenu = (row, x, y, focusFirst = false) => {
+		const menu = getActionMenu();
+		if (!menu || !row) return;
+		menu.replaceChildren();
+		menu.dataset.resultId = row.dataset.resultId;
+		addRowActions(menu, row.dataset.linkType, 'menu');
+		menuReturnRow = row;
+		menu.hidden = false;
+		menu.style.left = '0px';
+		menu.style.top = '0px';
+		const bounds = menu.getBoundingClientRect();
+		menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - bounds.width - 8))}px`;
+		menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - bounds.height - 8))}px`;
+		if (focusFirst) menu.querySelector('[role="menuitem"]')?.focus();
+	};
 	const labelTableCells = (table) => {
 		if (!table) return;
 		const labels = [...table.querySelectorAll('thead th')].map((heading) => heading.textContent.trim() || (heading.querySelector('input') ? 'Select' : ''));
 		table.querySelectorAll('tbody tr').forEach((row) => {
+			if (row.matches('[data-result-id]')) {
+				row.tabIndex = 0;
+				row.setAttribute('aria-haspopup', 'menu');
+				row.setAttribute('aria-keyshortcuts', 'Shift+F10');
+			}
 			[...row.cells].forEach((cell, index) => {
 				if (cell.colSpan < 2) cell.dataset.label = labels[index] || '';
+				if (cell.classList.contains('urlsniff-mobile-actions')) cell.dataset.label = 'Actions';
 			});
 		});
 	};
 	const buildRow = (item) => {
 		const row = document.createElement('tr');
 		row.dataset.resultId = String(item.id);
+		row.dataset.linkType = item.link_type;
 		const fixable = item.status === 'broken' && item.link_type === 'link' && Boolean(item.edit_link);
 		const selectCell = document.createElement('td');
 		if (fixable) {
@@ -183,42 +355,47 @@
 		resultCell.append(badge);
 		if (item.error) { const error = document.createElement('small'); error.textContent = item.error; resultCell.append(error); }
 		row.append(resultCell);
-		const checkedCell = document.createElement('td');
-		checkedCell.textContent = item.checked_at || '—';
-		row.append(checkedCell);
 		const fixCell = document.createElement('td');
 		if (fixable) {
 			const input = document.createElement('input');
 			input.type = 'url';
 			input.className = 'urlsniff-fix-url';
 			input.placeholder = 'Enter a replacement URL';
-			input.setAttribute('aria-label', `Proposed replacement for ${item.url}`);
+			input.setAttribute('aria-label', `Replacement URL for ${item.url}`);
 			fixCell.append(input);
 		}
 		row.append(fixCell);
-		const actions = document.createElement('td');
-		actions.className = 'urlsniff-actions';
-		actions.append(makeButton('Recheck', 'button-link urlsniff-recheck'));
-		if (item.link_type === 'link') {
-			actions.append(makeButton('Edit URL', 'button-link urlsniff-edit'));
-			actions.append(makeButton('Unlink', 'button-link urlsniff-unlink'));
-		}
-		actions.append(makeButton('Dismiss', 'button-link-delete urlsniff-delete'));
-		row.append(actions);
+		const actionsCell = document.createElement('td');
+		actionsCell.className = 'urlsniff-mobile-actions';
+		const actions = document.createElement('div');
+		actions.className = 'urlsniff-mobile-action-buttons';
+		addRowActions(actions, item.link_type, 'mobile');
+		actionsCell.append(actions);
+		row.append(actionsCell);
 		return row;
 	};
 	const updateSnapshot = (snapshot) => {
 		if (!snapshot) return;
+		closeActionMenu(false);
 		const resultsSection = document.querySelector('.urlsniff-results');
-		if (resultsSection) resultsSection.hidden = Number(snapshot.all_total) === 0;
+		if (resultsSection) {
+			resultsSection.dataset.resultCount = String(Number(snapshot.all_total) || 0);
+			resultsSection.hidden = Number(snapshot.all_total) === 0;
+		}
 		const tbody = document.querySelector('.urlsniff-results .urlsniff-table-wrap .urlsniff-table tbody');
 		if (!tbody) return;
 		const rows = Array.isArray(snapshot.rows) ? snapshot.rows : [];
-		if (rows.length) tbody.replaceChildren(...rows.map(buildRow));
+		if (rows.length) {
+			const resultRows = rows.map(buildRow);
+			tbody.replaceChildren(...resultRows);
+			resultRows.forEach((row) => {
+				if (recheckingIds.has(row.dataset.resultId)) setRowRechecking(row, true);
+			});
+		}
 		else {
 			const empty = document.createElement('tr');
 			const cell = document.createElement('td');
-			cell.colSpan = 8;
+			cell.colSpan = 6;
 			cell.className = 'urlsniff-empty';
 			cell.textContent = 'No results match your filters. Start a scan to audit your content.';
 			empty.append(cell);
@@ -226,7 +403,15 @@
 		}
 		labelTableCells(tbody.closest('table'));
 		const count = document.querySelector('.urlsniff-result-count');
-		if (count) count.textContent = `${snapshot.total} results · ${(snapshot.counts || {}).broken || 0} broken`;
+		if (count) {
+			const filters = [];
+			const search = document.querySelector('#urlsniff-search')?.value.trim();
+			const status = document.querySelector('.urlsniff-toolbar select[name="status"]')?.value;
+			if (search) filters.push(`${config.strings.searchFilter}: ${search}`);
+			if (status) filters.push(`${config.strings.statusFilter}: ${status.replace(/_/g, ' ')}`);
+			const filterSummary = filters.length ? ` · ${filters.join(' · ')}` : '';
+			count.textContent = `${snapshot.total} results · ${(snapshot.counts || {}).broken || 0} broken${filterSummary}`;
+		}
 		const footnote = document.querySelector('.urlsniff-footnote');
 		if (footnote) footnote.textContent = `${snapshot.total} results · Checks run from your server. External sites receive standard HTTP requests; no audit data leaves this site.`;
 		const pagination = document.querySelector('.urlsniff-pagination');
@@ -243,6 +428,9 @@
 	const updateHistory = (history) => {
 		const tbody = document.querySelector('.urlsniff-history-body');
 		if (!tbody || !Array.isArray(history)) return;
+		hasHistory = history.length > 0;
+		const clearButton = document.querySelector('.urlsniff-clear-history');
+		if (clearButton) clearButton.dataset.historyCount = String(history.length);
 		if (!history.length) {
 			const empty = document.createElement('tr');
 			const cell = document.createElement('td');
@@ -252,6 +440,7 @@
 			empty.append(cell);
 			tbody.replaceChildren(empty);
 			labelTableCells(tbody.closest('table'));
+			updateControls();
 			return;
 		}
 		const rows = history.map((scan, index) => {
@@ -276,6 +465,7 @@
 		});
 		tbody.replaceChildren(...rows);
 		labelTableCells(tbody.closest('table'));
+		updateControls();
 	};
 	const renderState = (state) => {
 		updateProgress(state);
@@ -302,23 +492,66 @@
 			retryDelay = Math.min(30000, retryDelay * 2);
 		}
 	};
-	const rowFor = (button) => button.closest('[data-result-id]');
 	document.addEventListener('change', (event) => {
 		if (event.target.matches('.urlsniff-select-all')) {
-			document.querySelectorAll('.urlsniff-select-fix').forEach((checkbox) => { checkbox.checked = event.target.checked; });
+			document.querySelectorAll('.urlsniff-select-fix').forEach((checkbox) => {
+				if (!checkbox.closest('tr')?.classList.contains('urlsniff-row-rechecking')) checkbox.checked = event.target.checked;
+			});
 		}
 		if (event.target.matches('.urlsniff-select-all,.urlsniff-select-fix,.urlsniff-fix-url')) updateControls();
 	});
 	document.addEventListener('input', (event) => {
 		if (event.target.matches('.urlsniff-fix-url')) updateControls();
 	});
+	document.addEventListener('contextmenu', (event) => {
+		if (event.target.closest('input,button,select,textarea,[contenteditable="true"]')) return;
+		const row = event.target.closest('.urlsniff-results tbody tr[data-result-id]');
+		if (!row) return;
+		if (window.matchMedia('(max-width: 782px)').matches) {
+			event.preventDefault();
+			return;
+		}
+		event.preventDefault();
+		if (row.classList.contains('urlsniff-row-rechecking')) return;
+		const keyboard = event.clientX === 0 && event.clientY === 0;
+		const bounds = row.getBoundingClientRect();
+		openActionMenu(row, keyboard ? bounds.left : event.clientX, keyboard ? bounds.top : event.clientY, keyboard);
+	});
+	document.addEventListener('keydown', (event) => {
+		if (window.matchMedia('(max-width: 782px)').matches) return;
+		if (actionMenu && !actionMenu.hidden && event.key === 'Escape') {
+			event.preventDefault();
+			closeActionMenu(true);
+			return;
+		}
+		if (event.key !== 'ContextMenu' && event.key !== 'Apps' && !(event.shiftKey && event.key === 'F10')) return;
+		if (event.target.closest('input,button,select,textarea,[contenteditable="true"]')) return;
+		const row = event.target.closest('.urlsniff-results tbody tr[data-result-id]');
+		if (!row) return;
+		event.preventDefault();
+		if (row.classList.contains('urlsniff-row-rechecking')) return;
+		const bounds = row.getBoundingClientRect();
+		openActionMenu(row, bounds.left, bounds.top, true);
+	});
+	document.addEventListener('scroll', () => closeActionMenu(false), true);
+	window.addEventListener('resize', () => closeActionMenu(false));
 	document.addEventListener('click', async (event) => {
+		if (actionMenu && !actionMenu.hidden && !actionMenu.contains(event.target)) closeActionMenu(false);
 		const button = event.target.closest('.urlsniff-start,.urlsniff-clear-history,.urlsniff-review-fixes,.urlsniff-cancel-fixes,.urlsniff-apply-fixes,.urlsniff-recheck,.urlsniff-unlink,.urlsniff-edit,.urlsniff-delete');
 		if (!button) return;
 		event.preventDefault();
 		try {
 			if (button.matches('.urlsniff-start')) {
-				if (starting || !window.confirm(config.strings.confirmScan)) return;
+				const resultCount = Number(document.querySelector('.urlsniff-results')?.dataset.resultCount || 0);
+				if (starting) return;
+				if (resultCount > 0) {
+					const choice = await showActionDialog({
+						title: config.strings.scanDialogTitle,
+						message: config.strings.confirmScan,
+						confirmLabel: config.strings.startNewScan
+					});
+					if (!choice.confirmed) return;
+				}
 				starting = true;
 				button.disabled = true;
 				generation++;
@@ -335,7 +568,14 @@
 				return;
 			}
 			if (button.matches('.urlsniff-clear-history')) {
-				if (scanActive || starting || !window.confirm(config.strings.confirmClearHistory)) return;
+				if (scanActive || starting) return;
+				const choice = await showActionDialog({
+					title: config.strings.clearHistoryDialogTitle,
+					message: config.strings.confirmClearHistory,
+					confirmLabel: config.strings.clearHistoryAction,
+					danger: true
+				});
+				if (!choice.confirmed) return;
 				button.disabled = true;
 				const state = await request('clear_history');
 				updateHistory(state.history);
@@ -382,23 +622,50 @@
 			}
 			const row = rowFor(button);
 			if (!row) return;
+			closeActionMenu(true);
 			const id = row.dataset.resultId;
 			if (button.matches('.urlsniff-recheck')) {
-				await request('recheck', { id });
-				await refresh(generation);
+				if (recheckingIds.has(id)) return;
+				setRowRechecking(row, true);
+				try {
+					await request('recheck', { id });
+					await refresh(generation);
+				} finally {
+					const currentRow = [...document.querySelectorAll('.urlsniff-results tbody tr[data-result-id]')].find((item) => item.dataset.resultId === id);
+					if (currentRow) setRowRechecking(currentRow, false);
+					else recheckingIds.delete(id);
+				}
 			} else if (button.matches('.urlsniff-unlink')) {
-				if (!window.confirm(config.strings.confirmUnlink)) return;
+				const choice = await showActionDialog({
+					title: config.strings.unlinkDialogTitle,
+					message: config.strings.confirmUnlink,
+					confirmLabel: config.strings.unlinkAction,
+					danger: true
+				});
+				if (!choice.confirmed) return;
 				await request('unlink', { id });
 				await refresh(generation);
 			} else if (button.matches('.urlsniff-edit')) {
 				const current = row.querySelector('.urlsniff-url')?.textContent || '';
-				const url = window.prompt('Enter the replacement HTTP or HTTPS URL:', current);
-				if (!url) return;
-				const result = await request('edit_url', { id, url });
+				const choice = await showActionDialog({
+					title: config.strings.editUrlDialogTitle,
+					message: config.strings.editUrlPrompt,
+					inputLabel: config.strings.replacementUrlLabel,
+					confirmLabel: config.strings.saveUrl,
+					value: current
+				});
+				if (!choice.confirmed) return;
+				const result = await request('edit_url', { id, url: choice.value });
 				setMessage(result.message);
 				await refresh(generation);
 			} else if (button.matches('.urlsniff-delete')) {
-				if (!window.confirm(config.strings.confirmDelete)) return;
+				const choice = await showActionDialog({
+					title: config.strings.dismissDialogTitle,
+					message: config.strings.confirmDelete,
+					confirmLabel: config.strings.dismissAction,
+					danger: true
+				});
+				if (!choice.confirmed) return;
 				await request('delete_result', { id });
 				await refresh(generation);
 			}
@@ -417,7 +684,7 @@
 				starting = false;
 				updateControls();
 			} else if (button.matches('.urlsniff-clear-history')) {
-				button.disabled = scanActive || starting;
+				updateControls();
 			} else if (button.matches('.urlsniff-apply-fixes')) {
 				button.disabled = false;
 				updateControls();

@@ -131,7 +131,11 @@ final class Scanner {
 			$post_types = array( 'post', 'page' );
 		}
 		$type_marks = implode( ',', array_fill( 0, count( $post_types ), '%s' ) );
-		$total = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type IN ({$type_marks}) AND post_status IN ('publish','private')", $post_types ) );
+		$total_raw = $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type IN ({$type_marks}) AND post_status IN ('publish','private')", $post_types ) );
+		if ( null === $total_raw || '' !== $wpdb->last_error ) {
+			return new \WP_Error( 'urlsniff_post_count_failed', __( 'The content to scan could not be counted. Existing results were kept.', 'urlsniff' ) );
+		}
+		$total = (int) $total_raw;
 		if ( false === $wpdb->query( 'DELETE FROM ' . Database::table_name() ) ) {
 			return new \WP_Error( 'urlsniff_clear_failed', __( 'Previous results could not be cleared. The scan was not started.', 'urlsniff' ) );
 		}
@@ -140,7 +144,16 @@ final class Scanner {
 		update_option( self::STATE_OPTION, $state, false );
 		wp_unschedule_hook( 'urlsniff_process_batch' );
 		if ( $total > 0 ) {
-			wp_schedule_single_event( time() + 1, 'urlsniff_process_batch', array( $scan_id ) );
+			$scheduled = $this->schedule_batch( $scan_id, 1 );
+			if ( is_wp_error( $scheduled ) ) {
+				$state['active'] = false;
+				$state['status'] = 'interrupted';
+				$state['finished'] = time();
+				$state['error'] = $scheduled->get_error_message();
+				$this->record_history( $state );
+				update_option( self::STATE_OPTION, $state, false );
+				return new \WP_Error( 'urlsniff_batch_schedule_failed', $state['error'] );
+			}
 		} else {
 			$this->record_history( $state );
 			update_option( self::STATE_OPTION, $state, false );
@@ -177,6 +190,13 @@ final class Scanner {
 	public function process_batch( $scan_id = '' ) {
 		$lock = $this->acquire_lock();
 		if ( is_wp_error( $lock ) ) {
+			$state = get_option( self::STATE_OPTION, array() );
+			if ( ! empty( $state['active'] ) && hash_equals( (string) ( $state['scan_id'] ?? '' ), (string) $scan_id ) ) {
+				$scheduled = $this->schedule_batch( $scan_id, 5 );
+				if ( is_wp_error( $scheduled ) ) {
+					update_option( 'urlsniff_schedule_error', $scheduled->get_error_message(), false );
+				}
+			}
 			return;
 		}
 		try {
@@ -197,6 +217,13 @@ final class Scanner {
 			if ( empty( $state['current_post'] ) ) {
 				$query_args = array_merge( array( absint( $state['cursor'] ) ), $post_types, array( 1 ) );
 				$post_id = $wpdb->get_var( $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE ID > %d AND post_type IN ({$type_marks}) AND post_status IN ('publish','private') ORDER BY ID ASC LIMIT %d", $query_args ) );
+				if ( '' !== $wpdb->last_error ) {
+					$state['active'] = false;
+					$state['status'] = 'interrupted';
+					$state['finished'] = time();
+					$state['error'] = __( 'The next content item could not be loaded. Start a new scan to continue.', 'urlsniff' );
+					break;
+				}
 				if ( ! $post_id ) {
 					$state['active'] = false;
 					$state['status'] = 'completed';
@@ -233,10 +260,18 @@ final class Scanner {
 			++$requests;
 		}
 		if ( ! empty( $state['active'] ) ) {
-			$state['status'] = 'scanning';
-			$state['last_activity'] = time();
-			wp_schedule_single_event( time() + 5, 'urlsniff_process_batch', array( $scan_id ) );
-		} elseif ( in_array( $state['status'] ?? '', array( 'completed', 'interrupted' ), true ) ) {
+			$scheduled = $this->schedule_batch( $scan_id, 5 );
+			if ( is_wp_error( $scheduled ) ) {
+				$state['active'] = false;
+				$state['status'] = 'interrupted';
+				$state['finished'] = time();
+				$state['error'] = $scheduled->get_error_message();
+			} else {
+				$state['status'] = 'scanning';
+				$state['last_activity'] = time();
+			}
+		}
+		if ( empty( $state['active'] ) && in_array( $state['status'] ?? '', array( 'completed', 'interrupted' ), true ) ) {
 			$this->record_history( $state );
 		}
 		update_option( self::STATE_OPTION, $state, false );
@@ -337,7 +372,9 @@ final class Scanner {
 	public function recheck( $row ) {
 		$settings = wp_parse_args( get_option( 'urlsniff_settings', array() ), Database::default_settings() );
 		$result = Url_Checker::check( $row->url, $settings, self::is_internal( $row->url ) );
-		Database::save_result( $row->post_id, array( 'url' => $row->url, 'text' => $row->link_text, 'type' => $row->link_type ), $result );
+		if ( ! Database::save_result( $row->post_id, array( 'url' => $row->url, 'text' => $row->link_text, 'type' => $row->link_type ), $result ) ) {
+			return new \WP_Error( 'urlsniff_recheck_save_failed', __( 'The URL was checked, but its result could not be saved.', 'urlsniff' ) );
+		}
 		return $result;
 	}
 
@@ -374,6 +411,21 @@ final class Scanner {
 		}
 		$state['history_recorded'] = true;
 		unset( $state['history_error'] );
+		return true;
+	}
+
+	private function schedule_batch( $scan_id, $delay ) {
+		$args = array( $scan_id );
+		$scheduled = wp_schedule_single_event( time() + absint( $delay ), 'urlsniff_process_batch', $args, true );
+		if ( is_wp_error( $scheduled ) ) {
+			if ( 'duplicate_event' === $scheduled->get_error_code() && wp_next_scheduled( 'urlsniff_process_batch', $args ) ) {
+				return true;
+			}
+			return new \WP_Error( 'urlsniff_batch_schedule_failed', $scheduled->get_error_message() );
+		}
+		if ( false === $scheduled && ! wp_next_scheduled( 'urlsniff_process_batch', $args ) ) {
+			return new \WP_Error( 'urlsniff_batch_schedule_failed', __( 'The scan batch could not be scheduled. Check that WordPress cron is available.', 'urlsniff' ) );
+		}
 		return true;
 	}
 
