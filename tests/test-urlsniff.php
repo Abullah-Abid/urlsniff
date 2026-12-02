@@ -73,7 +73,7 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 		$this->assertIsArray( get_option( 'urlsniff_settings' ) );
 	}
 
-	public function test_scan_history_retains_only_the_latest_25_summaries() {
+	public function test_scan_history_keeps_all_summaries() {
 		\UrlSniff\Database::activate();
 		for ( $scan = 0; $scan < 27; $scan++ ) {
 			$saved = \UrlSniff\Database::save_scan_history(
@@ -88,7 +88,7 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 			);
 			$this->assertTrue( $saved );
 		}
-		$this->assertCount( 25, \UrlSniff\Database::get_scan_history( 25 ) );
+		$this->assertCount( 27, \UrlSniff\Database::get_scan_history() );
 	}
 
 	public function test_ignore_rules_match_exact_url_domain_path_prefix_and_post() {
@@ -178,27 +178,28 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 		$this->assertSame( 1, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
 	}
 
-	public function test_clear_results_removes_rows_when_no_scan_is_active() {
+	public function test_clear_history_keeps_current_results() {
 		\UrlSniff\Database::activate();
 		$post_id = self::factory()->post->create();
 		\UrlSniff\Database::save_result( $post_id, array( 'url' => 'https://old.example/missing', 'text' => 'Old', 'type' => 'link' ), array( 'code' => 404, 'final_url' => 'https://old.example/missing', 'status' => 'broken', 'error' => '' ) );
 		$this->assertSame( 1, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+		\UrlSniff\Database::save_scan_history( array( 'scan_id' => wp_generate_uuid4(), 'status' => 'completed', 'started' => time() - 60, 'finished' => time(), 'total' => 1, 'done' => 1 ) );
 
-		$deleted = \UrlSniff\Scanner::instance()->clear_results();
+		$deleted = \UrlSniff\Scanner::instance()->clear_history();
 
 		$this->assertSame( 1, $deleted );
-		$this->assertSame( 0, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+		$this->assertSame( 1, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+		$this->assertSame( array(), \UrlSniff\Database::get_scan_history() );
 	}
 
-	public function test_clear_results_preserves_rows_while_scan_is_active() {
+	public function test_clear_history_is_blocked_while_scan_is_active() {
 		\UrlSniff\Database::activate();
-		$post_id = self::factory()->post->create();
-		\UrlSniff\Database::save_result( $post_id, array( 'url' => 'https://old.example/missing', 'text' => 'Old', 'type' => 'link' ), array( 'code' => 404, 'final_url' => 'https://old.example/missing', 'status' => 'broken', 'error' => '' ) );
+		\UrlSniff\Database::save_scan_history( array( 'scan_id' => wp_generate_uuid4(), 'status' => 'completed', 'started' => time() - 60, 'finished' => time(), 'total' => 1, 'done' => 1 ) );
 		$previous = get_option( \UrlSniff\Scanner::STATE_OPTION, null );
-		update_option( \UrlSniff\Scanner::STATE_OPTION, array( 'scan_id' => 'active-clear-test', 'active' => true, 'status' => 'scanning', 'total' => 1, 'done' => 0, 'last_activity' => time() ), false );
+		update_option( \UrlSniff\Scanner::STATE_OPTION, array( 'scan_id' => 'active-clear-history-test', 'active' => true, 'status' => 'scanning', 'total' => 1, 'done' => 0, 'last_activity' => time() ), false );
 
 		try {
-			$cleared = \UrlSniff\Scanner::instance()->clear_results();
+			$cleared = \UrlSniff\Scanner::instance()->clear_history();
 		} finally {
 			if ( null === $previous ) {
 				delete_option( \UrlSniff\Scanner::STATE_OPTION );
@@ -209,7 +210,7 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 
 		$this->assertWPError( $cleared );
 		$this->assertSame( 'urlsniff_scan_active', $cleared->get_error_code() );
-		$this->assertSame( 1, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+		$this->assertCount( 1, \UrlSniff\Database::get_scan_history() );
 	}
 
 	public function test_starting_with_no_posts_completes_without_scheduling() {
@@ -221,7 +222,7 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 		$this->assertSame( 0, $progress['total'] );
 		$this->assertSame( 0, $progress['done'] );
 		$this->assertNull( $progress['percent'] );
-		$this->assertSame( $progress['scan_id'], \UrlSniff\Database::get_scan_history( 25 )[0]['scan_id'] );
+		$this->assertSame( $progress['scan_id'], \UrlSniff\Database::get_scan_history()[0]['scan_id'] );
 		$this->assertFalse( wp_next_scheduled( 'urlsniff_process_batch' ) );
 	}
 

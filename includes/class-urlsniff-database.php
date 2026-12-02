@@ -129,25 +129,22 @@ final class Database {
 		if ( false === $saved ) {
 			return new \WP_Error( 'urlsniff_history_save_failed', __( 'The completed scan could not be saved to history.', 'urlsniff' ) );
 		}
-		$history_table = self::history_table_name();
-		$keep_ids = $wpdb->get_col( $wpdb->prepare( "SELECT id FROM {$history_table} ORDER BY id DESC LIMIT %d", 25 ) );
-		if ( null === $keep_ids ) {
-			return new \WP_Error( 'urlsniff_history_retention_failed', __( 'Scan history retention could not be applied.', 'urlsniff' ) );
-		}
-		if ( $keep_ids ) {
-			$keep_ids = implode( ',', array_map( 'absint', $keep_ids ) );
-			if ( false === $wpdb->query( "DELETE FROM {$history_table} WHERE id NOT IN ({$keep_ids})" ) ) {
-				return new \WP_Error( 'urlsniff_history_retention_failed', __( 'Older scan history could not be removed.', 'urlsniff' ) );
-			}
-		}
 		return true;
 	}
 
-	public static function get_scan_history( $limit = 25 ) {
+	public static function get_scan_history() {
 		global $wpdb;
-		$limit = min( 25, max( 1, absint( $limit ) ) );
 		$table = self::history_table_name();
-		return $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$table} ORDER BY id DESC LIMIT %d", $limit ), ARRAY_A );
+		return $wpdb->get_results( "SELECT * FROM {$table} ORDER BY id DESC", ARRAY_A );
+	}
+
+	public static function clear_scan_history() {
+		global $wpdb;
+		$deleted = $wpdb->query( 'DELETE FROM ' . self::history_table_name() );
+		if ( false === $deleted ) {
+			return new \WP_Error( 'urlsniff_history_clear_failed', __( 'Scan history could not be cleared. Please try again.', 'urlsniff' ) );
+		}
+		return (int) $deleted;
 	}
 
 	public static function save_result( $post_id, $item, $check ) {

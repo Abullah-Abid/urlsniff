@@ -19,7 +19,7 @@ Features include:
 * Daily, weekly, or 30-day automatic scans using bounded background batches.
 * Searchable, status-filterable, paginated results and CSV export.
 * Individual rechecks, link URL editing, unlinking, and result dismissal.
-* A 25-scan history with broken-link trend summaries; historical URLs are not retained.
+* Unlimited scan history with broken-link trend summaries; clear history without deleting current results. Historical URLs are not retained.
 * Exact URL, domain, URL-prefix, and post-ID scan exclusions.
 * Reviewed bulk link replacements: enter proposed URLs, preview the selected edits, then explicitly apply them.
 * Scan-aware controls, one-click results clearing, and dashboard email support.
@@ -43,7 +43,7 @@ UrlSniff processes a limited number of content records per WP-Cron request. Site
 
 = What does scan history retain? =
 
-The latest 25 scan summaries include status, post/result counts, broken-link counts, and errors. Historical URLs and result rows are not retained.
+Scan summaries are retained until you clear history and include status, post/result counts, broken-link counts, and errors. Clearing history does not remove current results. Historical URLs and result rows are not retained.
 
 = Does UrlSniff change content automatically? =
 
@@ -59,13 +59,13 @@ Settings can exclude exact URLs, a domain and its subdomains, full-URL prefixes,
 
 = What data is collected? =
 
-Current results store the URL, post ID, link text, type, HTTP result, and timestamps in the site's database. The latest 25 history entries store summary counts only, not historical URLs. Scan preferences and ignore rules are also stored locally. UrlSniff does not send audit results to a third-party service. Outbound requests disclose ordinary server request metadata (including its IP address) to each checked URL's host.
+Current results store the URL, post ID, link text, type, HTTP result, and timestamps in the site's database. Scan history stores summary counts only, not historical URLs, and is retained until cleared. Scan preferences and ignore rules are also stored locally. UrlSniff does not send audit results to a third-party service. Outbound requests disclose ordinary server request metadata (including its IP address) to each checked URL's host.
 
 == Changelog ==
 
 = 1.0.0 =
 * Add selectable daily, weekly, and 30-day automatic scans.
-* Store the latest 25 scan summaries and display broken-link trends.
+* Store unlimited scan summaries, display broken-link trends, and clear history independently of current results.
 * Add URL, domain, path-prefix, and post-ID scan exclusions.
 * Add reviewed bulk link replacement with explicit confirmation.
 * Add scan-safe controls, protected result clearing, and seller email support.

@@ -166,15 +166,10 @@ final class Scanner {
 		}
 	}
 
-	public function clear_results() {
+	public function clear_history() {
 		return $this->when_idle(
 			function () {
-			global $wpdb;
-			$deleted = $wpdb->query( 'DELETE FROM ' . Database::table_name() );
-			if ( false === $deleted ) {
-				return new \WP_Error( 'urlsniff_clear_failed', __( 'Results could not be cleared. Please try again.', 'urlsniff' ) );
-			}
-			return (int) $deleted;
+				return Database::clear_scan_history();
 			}
 		);
 	}

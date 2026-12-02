@@ -38,7 +38,7 @@
 			if (busy) startButton.setAttribute('aria-busy', 'true');
 			else startButton.removeAttribute('aria-busy');
 		}
-		const clearButton = document.querySelector('.urlsniff-clear-results');
+		const clearButton = document.querySelector('.urlsniff-clear-history');
 		if (clearButton) clearButton.disabled = busy;
 		document.querySelectorAll('.urlsniff-select-all,.urlsniff-select-fix,.urlsniff-fix-url').forEach((control) => { control.disabled = busy; });
 		const reviewButton = document.querySelector('.urlsniff-review-fixes');
@@ -65,11 +65,13 @@
 		status: document.querySelector('.urlsniff-toolbar select[name="status"]')?.value || ''
 	});
 	const updateProgress = (state) => {
+		const section = document.querySelector('.urlsniff-progress');
 		const progress = document.querySelector('.urlsniff-progress progress');
 		const label = document.querySelector('.urlsniff-progress-label');
 		if (!label) return;
 		scanActive = Boolean(state.active);
 		scanStatus = state.status || 'ready';
+		if (section) section.hidden = !(scanActive || ['completed', 'interrupted'].includes(scanStatus));
 		updateControls();
 		const total = Number(state.total) || 0;
 		const done = Number(state.done) || 0;
@@ -121,6 +123,15 @@
 		button.className = className;
 		button.textContent = label;
 		return button;
+	};
+	const labelTableCells = (table) => {
+		if (!table) return;
+		const labels = [...table.querySelectorAll('thead th')].map((heading) => heading.textContent.trim() || (heading.querySelector('input') ? 'Select' : ''));
+		table.querySelectorAll('tbody tr').forEach((row) => {
+			[...row.cells].forEach((cell, index) => {
+				if (cell.colSpan < 2) cell.dataset.label = labels[index] || '';
+			});
+		});
 	};
 	const buildRow = (item) => {
 		const row = document.createElement('tr');
@@ -197,8 +208,11 @@
 		return row;
 	};
 	const updateSnapshot = (snapshot) => {
-		const tbody = document.querySelector('.urlsniff-table tbody');
-		if (!tbody || !snapshot) return;
+		if (!snapshot) return;
+		const resultsSection = document.querySelector('.urlsniff-results');
+		if (resultsSection) resultsSection.hidden = Number(snapshot.all_total) === 0;
+		const tbody = document.querySelector('.urlsniff-results .urlsniff-table-wrap .urlsniff-table tbody');
+		if (!tbody) return;
 		const rows = Array.isArray(snapshot.rows) ? snapshot.rows : [];
 		if (rows.length) tbody.replaceChildren(...rows.map(buildRow));
 		else {
@@ -210,6 +224,7 @@
 			empty.append(cell);
 			tbody.replaceChildren(empty);
 		}
+		labelTableCells(tbody.closest('table'));
 		const count = document.querySelector('.urlsniff-result-count');
 		if (count) count.textContent = `${snapshot.total} results · ${(snapshot.counts || {}).broken || 0} broken`;
 		const footnote = document.querySelector('.urlsniff-footnote');
@@ -236,6 +251,7 @@
 			cell.textContent = 'Completed scans will appear here.';
 			empty.append(cell);
 			tbody.replaceChildren(empty);
+			labelTableCells(tbody.closest('table'));
 			return;
 		}
 		const rows = history.map((scan, index) => {
@@ -259,6 +275,7 @@
 			return row;
 		});
 		tbody.replaceChildren(...rows);
+		labelTableCells(tbody.closest('table'));
 	};
 	const renderState = (state) => {
 		updateProgress(state);
@@ -296,7 +313,7 @@
 		if (event.target.matches('.urlsniff-fix-url')) updateControls();
 	});
 	document.addEventListener('click', async (event) => {
-		const button = event.target.closest('.urlsniff-start,.urlsniff-clear-results,.urlsniff-review-fixes,.urlsniff-cancel-fixes,.urlsniff-apply-fixes,.urlsniff-recheck,.urlsniff-unlink,.urlsniff-edit,.urlsniff-delete');
+		const button = event.target.closest('.urlsniff-start,.urlsniff-clear-history,.urlsniff-review-fixes,.urlsniff-cancel-fixes,.urlsniff-apply-fixes,.urlsniff-recheck,.urlsniff-unlink,.urlsniff-edit,.urlsniff-delete');
 		if (!button) return;
 		event.preventDefault();
 		try {
@@ -307,7 +324,7 @@
 				generation++;
 				window.clearTimeout(pollTimer);
 				const runGeneration = generation;
-				updateProgress({ status: 'preparing', total: 0, done: 0, percent: null });
+				updateProgress({ active: true, status: 'preparing', total: 0, done: 0, percent: null });
 				clearMessage();
 				const state = await startNewScan();
 				if (runGeneration === generation) {
@@ -317,14 +334,12 @@
 				}
 				return;
 			}
-			if (button.matches('.urlsniff-clear-results')) {
-				if (scanActive || starting || !window.confirm(config.strings.confirmClearResults)) return;
+			if (button.matches('.urlsniff-clear-history')) {
+				if (scanActive || starting || !window.confirm(config.strings.confirmClearHistory)) return;
 				button.disabled = true;
-				const state = await request('clear_results');
-				renderState(state);
-				clearMessage();
-				setMessage(state.message || config.strings.resultsCleared, 'success');
-				if (state.active) schedulePoll(3000, generation);
+				const state = await request('clear_history');
+				updateHistory(state.history);
+				setMessage(state.message || config.strings.historyCleared, 'success');
 				return;
 			}
 			if (button.matches('.urlsniff-review-fixes')) {
@@ -401,7 +416,7 @@
 			if (button.matches('.urlsniff-start')) {
 				starting = false;
 				updateControls();
-			} else if (button.matches('.urlsniff-clear-results')) {
+			} else if (button.matches('.urlsniff-clear-history')) {
 				button.disabled = scanActive || starting;
 			} else if (button.matches('.urlsniff-apply-fixes')) {
 				button.disabled = false;
@@ -409,5 +424,6 @@
 			}
 		}
 	});
+	document.querySelectorAll('.urlsniff-table').forEach(labelTableCells);
 	if (document.querySelector('.urlsniff-progress')) refresh(generation);
 }());
