@@ -10,6 +10,7 @@ final class Scanner {
 	private static $instance;
 	const STATE_OPTION = 'urlsniff_scan_state';
 	const LOCK_OPTION = 'urlsniff_scan_lock';
+	const DEACTIVATION_OPTION = 'urlsniff_deactivation_requested';
 	const LOCK_TTL = 900;
 	const SCHEDULE_HOOK = 'urlsniff_scheduled_scan';
 
@@ -34,11 +35,26 @@ final class Scanner {
 	}
 
 	public static function deactivate() {
+		update_option( self::DEACTIVATION_OPTION, 1, false );
 		wp_unschedule_hook( 'urlsniff_process_batch' );
 		wp_clear_scheduled_hook( self::SCHEDULE_HOOK );
+		$scanner = self::instance();
+		$lock = $scanner->acquire_lock();
+		if ( is_wp_error( $lock ) ) {
+			return;
+		}
+		try {
+			$scanner->mark_active_scan_interrupted();
+			delete_option( self::DEACTIVATION_OPTION );
+		} finally {
+			$scanner->release_lock( $lock );
+			wp_unschedule_hook( 'urlsniff_process_batch' );
+			wp_clear_scheduled_hook( self::SCHEDULE_HOOK );
+		}
 	}
 
 	public function ensure_automatic_scan() {
+		$this->recover_deactivation();
 		$settings = wp_parse_args( get_option( 'urlsniff_settings', array() ), Database::default_settings() );
 		$frequency = sanitize_key( $settings['scan_frequency'] );
 		$recurrence = $this->schedule_recurrence( $frequency );
@@ -260,6 +276,12 @@ final class Scanner {
 			++$requests;
 		}
 		if ( ! empty( $state['active'] ) ) {
+			if ( get_option( self::DEACTIVATION_OPTION ) ) {
+				$this->mark_active_scan_interrupted( $state );
+				delete_option( self::DEACTIVATION_OPTION );
+			}
+		}
+		if ( ! empty( $state['active'] ) ) {
 			$scheduled = $this->schedule_batch( $scan_id, 5 );
 			if ( is_wp_error( $scheduled ) ) {
 				$state['active'] = false;
@@ -412,6 +434,38 @@ final class Scanner {
 		$state['history_recorded'] = true;
 		unset( $state['history_error'] );
 		return true;
+	}
+
+	private function mark_active_scan_interrupted( &$state = null ) {
+		if ( null === $state ) {
+			$state = get_option( self::STATE_OPTION, array() );
+		}
+		if ( empty( $state['active'] ) ) {
+			return;
+		}
+		$state['active'] = false;
+		$state['status'] = 'interrupted';
+		$state['finished'] = time();
+		$state['error'] = __( 'The plugin was deactivated before this scan finished.', 'urlsniff' );
+		$this->record_history( $state );
+		update_option( self::STATE_OPTION, $state, false );
+	}
+
+	private function recover_deactivation() {
+		if ( ! get_option( self::DEACTIVATION_OPTION ) ) {
+			return;
+		}
+		$lock = $this->acquire_lock();
+		if ( is_wp_error( $lock ) ) {
+			return;
+		}
+		try {
+			$this->mark_active_scan_interrupted();
+			delete_option( self::DEACTIVATION_OPTION );
+			wp_unschedule_hook( 'urlsniff_process_batch' );
+		} finally {
+			$this->release_lock( $lock );
+		}
 	}
 
 	private function schedule_batch( $scan_id, $delay ) {

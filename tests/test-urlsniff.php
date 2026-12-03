@@ -118,7 +118,11 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 			);
 			$this->assertTrue( $saved );
 		}
-		$this->assertCount( 27, \UrlSniff\Database::get_scan_history() );
+		$latest = \UrlSniff\Database::get_scan_history( 0, 25 );
+		$this->assertCount( 25, $latest );
+		$older = \UrlSniff\Database::get_scan_history( $latest[24]['id'], 25 );
+		$this->assertCount( 2, $older );
+		$this->assertLessThan( $latest[24]['id'], $older[0]['id'] );
 	}
 
 	public function test_ignore_rules_match_exact_url_domain_path_prefix_and_post() {
@@ -176,10 +180,40 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 		$this->assertSame( 1, $result_count );
 	}
 
-	public function test_deactivation_clears_scan_schedule() {
-		wp_schedule_single_event( time() + 60, 'urlsniff_process_batch', array( 'test-scan' ) );
-		\UrlSniff\Scanner::deactivate();
-		$this->assertFalse( wp_next_scheduled( 'urlsniff_process_batch', array( 'test-scan' ) ) );
+	public function test_deactivation_marks_active_scan_interrupted_and_clears_schedule() {
+		\UrlSniff\Database::activate();
+		$previous = get_option( \UrlSniff\Scanner::STATE_OPTION, null );
+		$scan_id = wp_generate_uuid4();
+		update_option( \UrlSniff\Scanner::STATE_OPTION, array( 'scan_id' => $scan_id, 'active' => true, 'status' => 'scanning', 'total' => 3, 'done' => 1, 'started' => time() - 60, 'last_activity' => time() ), false );
+		wp_schedule_single_event( time() + 60, 'urlsniff_process_batch', array( $scan_id ) );
+		add_option( \UrlSniff\Scanner::LOCK_OPTION, 'test-lock|' . time(), '', false );
+
+		try {
+			\UrlSniff\Scanner::deactivate();
+			delete_option( \UrlSniff\Scanner::LOCK_OPTION );
+			\UrlSniff\Scanner::instance()->ensure_automatic_scan();
+			$state = get_option( \UrlSniff\Scanner::STATE_OPTION );
+			$history = $GLOBALS['wpdb']->get_row(
+				$GLOBALS['wpdb']->prepare(
+					'SELECT status FROM ' . \UrlSniff\Database::history_table_name() . ' WHERE scan_id=%s',
+					$scan_id
+				),
+				ARRAY_A
+			);
+			$this->assertFalse( $state['active'] );
+			$this->assertSame( 'interrupted', $state['status'] );
+			$this->assertSame( 'interrupted', $history['status'] );
+			$this->assertFalse( get_option( \UrlSniff\Scanner::DEACTIVATION_OPTION ) );
+			$this->assertFalse( wp_next_scheduled( 'urlsniff_process_batch', array( $scan_id ) ) );
+		} finally {
+			$GLOBALS['wpdb']->delete( \UrlSniff\Database::history_table_name(), array( 'scan_id' => $scan_id ), array( '%s' ) );
+			delete_option( \UrlSniff\Scanner::LOCK_OPTION );
+			if ( null === $previous ) {
+				delete_option( \UrlSniff\Scanner::STATE_OPTION );
+			} else {
+				update_option( \UrlSniff\Scanner::STATE_OPTION, $previous, false );
+			}
+		}
 	}
 
 	public function test_starting_a_scan_clears_previous_results_and_initializes_progress() {
@@ -371,6 +405,7 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 		$this->assertFalse( get_option( 'urlsniff_db_version' ) );
 		$this->assertFalse( get_option( 'urlsniff_scan_state' ) );
 		$this->assertFalse( get_option( 'urlsniff_scan_lock' ) );
+		$this->assertFalse( get_option( 'urlsniff_deactivation_requested' ) );
 		$this->assertNotSame( \UrlSniff\Database::history_table_name(), $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SHOW TABLES LIKE %s', \UrlSniff\Database::history_table_name() ) ) );
 	}
 }

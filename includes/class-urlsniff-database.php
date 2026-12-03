@@ -132,10 +132,18 @@ final class Database {
 		return true;
 	}
 
-	public static function get_scan_history() {
+	public static function get_scan_history( $before_id = 0, $limit = 26 ) {
 		global $wpdb;
 		$table = self::history_table_name();
-		return $wpdb->get_results( "SELECT * FROM {$table} ORDER BY id DESC", ARRAY_A );
+		$before_id = absint( $before_id );
+		$limit     = min( 101, max( 1, absint( $limit ) ) );
+		$columns   = 'id,scan_id,status,finished_at,total_posts,completed_posts,result_count,broken_count,error_count';
+		if ( $before_id ) {
+			$query = $wpdb->prepare( "SELECT {$columns} FROM {$table} WHERE id < %d ORDER BY id DESC LIMIT %d", $before_id, $limit );
+		} else {
+			$query = $wpdb->prepare( "SELECT {$columns} FROM {$table} ORDER BY id DESC LIMIT %d", $limit );
+		}
+		return $wpdb->get_results( $query, ARRAY_A );
 	}
 
 	public static function clear_scan_history() {

@@ -22,7 +22,7 @@ Features include:
 * Unlimited scan history with broken-link trend summaries; clear history without deleting current results. Historical URLs are not retained.
 * Exact URL, domain, URL-prefix, and post-ID scan exclusions.
 * Reviewed bulk link replacements: enter proposed URLs, preview the selected edits, then explicitly apply them.
-* Scan-aware controls, one-click results clearing, and dashboard email support.
+* Scan-aware controls, clearable scan-history summaries, and dashboard email support.
 * Request timeouts, limited response reads, redirect caps, and checks against private or reserved IP addresses.
 
 == Installation ==
@@ -35,7 +35,7 @@ Features include:
 
 = Why do some checks show as blocked? =
 
-UrlSniff blocks hosts that resolve to private or reserved IP ranges to reduce server-side request forgery risk. This includes development, intranet, and some staging URLs.
+UrlSniff blocks private or reserved external destinations to reduce server-side request forgery risk. It can check a local WordPress site's own same-origin URLs, including localhost, when that origin matches the configured site URL. This exception does not allow other private hosts or redirects to private destinations.
 
 = How do background scans run? =
 
@@ -59,7 +59,15 @@ Settings can exclude exact URLs, a domain and its subdomains, full-URL prefixes,
 
 = What data is collected? =
 
-Current results store the URL, post ID, link text, type, HTTP result, and timestamps in the site's database. Scan history stores summary counts only, not historical URLs, and is retained until cleared. Scan preferences and ignore rules are also stored locally. UrlSniff does not send audit results to a third-party service. Outbound requests disclose ordinary server request metadata (including its IP address) to each checked URL's host.
+Current results store the URL, post ID, link text, type, HTTP result, and timestamps in the site's database. Scan history stores summary counts only, not historical URLs, and is retained until cleared. History is displayed in pages so older summaries remain accessible without loading the complete history at once. Scan preferences and ignore rules are also stored locally. UrlSniff does not upload scan reports to a third-party service. Each checked URL's host receives a normal HTTP request, including the WordPress server's IP address and standard request metadata.
+
+= How are results and history cleared? =
+
+Starting a new manual scan replaces current results after confirmation when results exist; cancelling leaves them untouched. Scheduled scans also replace the current result set when they start. Clear History deletes scan summaries only and does not delete current results. Deactivation retains UrlSniff data, marks an active scan as interrupted, and clears scheduled events; automatic schedules are restored when the plugin runs again. Uninstall deletes UrlSniff's tables, settings, scan state, and scheduled tasks.
+
+= What support is included? =
+
+Contact hello.codedbyabdullah@gmail.com for support by email. Support covers installation and configuration questions, clarification of documented features, and investigation of reproducible UrlSniff bugs. Custom development and issues caused by hosting or unrelated third-party products are outside the plugin's support scope.
 
 == Changelog ==
 
@@ -68,7 +76,8 @@ Current results store the URL, post ID, link text, type, HTTP result, and timest
 * Store unlimited scan summaries, display broken-link trends, and clear history independently of current results.
 * Add URL, domain, path-prefix, and post-ID scan exclusions.
 * Add reviewed bulk link replacement with explicit confirmation.
-* Add scan-safe controls, protected result clearing, and seller email support.
+* Add scan-safe controls, clearable scan history, and seller email support.
 * Refresh scan progress and results automatically and reset old results only after scan confirmation.
 * Safely check same-origin internal URLs while preserving protections against private external destinations.
+* Record active scans as interrupted when the plugin is deactivated.
 * Include searchable results, CSV export, scan settings, and uninstall cleanup.

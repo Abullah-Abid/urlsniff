@@ -11,6 +11,12 @@
 	let retryDelay = 5000;
 	let pendingFixes = [];
 	let hasHistory = Number(document.querySelector('.urlsniff-clear-history')?.dataset.historyCount || 0) > 0;
+	let latestHistoryRows = [];
+	let olderHistoryRows = [];
+	let historyNextBefore = 0;
+	let historyHasMore = false;
+	let historyLoading = false;
+	let historyOlderLoaded = false;
 	let actionMenu = null;
 	let menuReturnRow = null;
 	let actionDialogOpen = false;
@@ -44,7 +50,12 @@
 			else startButton.removeAttribute('aria-busy');
 		}
 		const clearButton = document.querySelector('.urlsniff-clear-history');
-		if (clearButton) clearButton.disabled = busy || !hasHistory;
+		if (clearButton) clearButton.disabled = busy || !hasHistory || historyLoading;
+		const loadHistoryButton = document.querySelector('.urlsniff-load-history');
+		if (loadHistoryButton) {
+			loadHistoryButton.disabled = historyLoading || !historyHasMore;
+			loadHistoryButton.textContent = historyLoading ? config.strings.loadingHistory : config.strings.loadOlderHistory;
+		}
 		document.querySelectorAll('.urlsniff-select-all,.urlsniff-select-fix,.urlsniff-fix-url').forEach((control) => { control.disabled = busy; });
 		const reviewButton = document.querySelector('.urlsniff-review-fixes');
 		if (reviewButton) {
@@ -413,7 +424,7 @@
 			count.textContent = `${snapshot.total} results · ${(snapshot.counts || {}).broken || 0} broken${filterSummary}`;
 		}
 		const footnote = document.querySelector('.urlsniff-footnote');
-		if (footnote) footnote.textContent = `${snapshot.total} results · Checks run from your server. External sites receive standard HTTP requests; no audit data leaves this site.`;
+		if (footnote) footnote.textContent = `${snapshot.total} results · ${config.strings.privacyFootnote}`;
 		const pagination = document.querySelector('.urlsniff-pagination');
 		if (pagination) {
 			pagination.replaceChildren();
@@ -427,33 +438,63 @@
 	};
 	const updateHistory = (history) => {
 		const tbody = document.querySelector('.urlsniff-history-body');
-		if (!tbody || !Array.isArray(history)) return;
-		hasHistory = history.length > 0;
+		if (!tbody || !history || !Array.isArray(history.rows)) return;
+		const previousLatestRows = latestHistoryRows;
+		latestHistoryRows = history.rows;
+		if (!historyOlderLoaded) {
+			historyHasMore = Boolean(history.has_more);
+			historyNextBefore = Number(history.next_before_id) || 0;
+		} else if (latestHistoryRows.length) {
+			const firstLatestId = Math.min(...latestHistoryRows.map((scan) => Number(scan.id) || 0));
+			const retainedRows = new Map();
+			[...olderHistoryRows, ...previousLatestRows].forEach((scan) => retainedRows.set(Number(scan.id), scan));
+			olderHistoryRows = [...retainedRows.values()].filter((scan) => Number(scan.id) < firstLatestId);
+		}
+		if (!latestHistoryRows.length && !history.has_more) {
+			latestHistoryRows = [];
+			olderHistoryRows = [];
+			historyHasMore = false;
+			historyNextBefore = 0;
+			historyOlderLoaded = false;
+		}
+		renderHistory();
+	};
+	const renderHistory = () => {
+		const tbody = document.querySelector('.urlsniff-history-body');
+		if (!tbody) return;
+		const uniqueRows = new Map();
+		[...latestHistoryRows, ...olderHistoryRows].forEach((scan) => uniqueRows.set(Number(scan.id), scan));
+		const history = [...uniqueRows.values()].sort((first, second) => Number(second.id) - Number(first.id));
+		hasHistory = history.length > 0 || historyHasMore;
 		const clearButton = document.querySelector('.urlsniff-clear-history');
-		if (clearButton) clearButton.dataset.historyCount = String(history.length);
+		if (clearButton) clearButton.dataset.historyCount = hasHistory ? '1' : '0';
+		const loadButton = document.querySelector('.urlsniff-load-history');
+		if (loadButton) {
+			loadButton.dataset.beforeId = String(historyNextBefore);
+			loadButton.hidden = !historyHasMore;
+		}
 		if (!history.length) {
 			const empty = document.createElement('tr');
 			const cell = document.createElement('td');
 			cell.colSpan = 7;
 			cell.className = 'urlsniff-empty';
-			cell.textContent = 'Completed scans will appear here.';
+			cell.textContent = config.strings.completedScansEmpty;
 			empty.append(cell);
 			tbody.replaceChildren(empty);
 			labelTableCells(tbody.closest('table'));
 			updateControls();
 			return;
 		}
-		const rows = history.map((scan, index) => {
+		const rows = history.map((scan) => {
 			const row = document.createElement('tr');
-			const older = history[index + 1];
-			const change = older ? Number(scan.broken_count) - Number(older.broken_count) : null;
+			const change = scan.broken_change;
 			const values = [
 				scan.finished_at || '',
-				scan.status || '',
+				scan.status ? scan.status.charAt(0).toUpperCase() + scan.status.slice(1) : '',
 				`${Number(scan.completed_posts) || 0} / ${Number(scan.total_posts) || 0}`,
 				String(Number(scan.result_count) || 0),
 				String(Number(scan.broken_count) || 0),
-				change === null ? '—' : `${change > 0 ? '+' : ''}${change}`,
+				change === null ? config.strings.historyChangeUnavailable : `${change >= 0 ? '+' : ''}${change}`,
 				String(Number(scan.error_count) || 0)
 			];
 			values.forEach((value) => {
@@ -537,7 +578,7 @@
 	window.addEventListener('resize', () => closeActionMenu(false));
 	document.addEventListener('click', async (event) => {
 		if (actionMenu && !actionMenu.hidden && !actionMenu.contains(event.target)) closeActionMenu(false);
-		const button = event.target.closest('.urlsniff-start,.urlsniff-clear-history,.urlsniff-review-fixes,.urlsniff-cancel-fixes,.urlsniff-apply-fixes,.urlsniff-recheck,.urlsniff-unlink,.urlsniff-edit,.urlsniff-delete');
+		const button = event.target.closest('.urlsniff-start,.urlsniff-clear-history,.urlsniff-load-history,.urlsniff-review-fixes,.urlsniff-cancel-fixes,.urlsniff-apply-fixes,.urlsniff-recheck,.urlsniff-unlink,.urlsniff-edit,.urlsniff-delete');
 		if (!button) return;
 		event.preventDefault();
 		try {
@@ -580,6 +621,20 @@
 				const state = await request('clear_history');
 				updateHistory(state.history);
 				setMessage(state.message || config.strings.historyCleared, 'success');
+				return;
+			}
+			if (button.matches('.urlsniff-load-history')) {
+				if (historyLoading || !historyHasMore || !historyNextBefore) return;
+				historyLoading = true;
+				updateControls();
+				const state = await request('history_page', { before: String(historyNextBefore) });
+				const page = state.history;
+				const existing = new Set([...latestHistoryRows, ...olderHistoryRows].map((scan) => Number(scan.id)));
+				olderHistoryRows.push(...page.rows.filter((scan) => !existing.has(Number(scan.id))));
+				historyHasMore = Boolean(page.has_more);
+				historyNextBefore = Number(page.next_before_id) || 0;
+				historyOlderLoaded = true;
+				renderHistory();
 				return;
 			}
 			if (button.matches('.urlsniff-review-fixes')) {
@@ -684,6 +739,9 @@
 				starting = false;
 				updateControls();
 			} else if (button.matches('.urlsniff-clear-history')) {
+				updateControls();
+			} else if (button.matches('.urlsniff-load-history')) {
+				historyLoading = false;
 				updateControls();
 			} else if (button.matches('.urlsniff-apply-fixes')) {
 				button.disabled = false;

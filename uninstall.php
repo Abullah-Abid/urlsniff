@@ -13,5 +13,6 @@ delete_option( 'urlsniff_settings' );
 delete_option( 'urlsniff_schedule_error' );
 delete_option( 'urlsniff_scan_state' );
 delete_option( 'urlsniff_scan_lock' );
+delete_option( 'urlsniff_deactivation_requested' );
 wp_unschedule_hook( 'urlsniff_process_batch' );
 wp_clear_scheduled_hook( 'urlsniff_scheduled_scan' );

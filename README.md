@@ -12,11 +12,11 @@ UrlSniff is a lightweight, privacy-first WordPress plugin for auditing broken li
 
 - Daily, weekly, or 30-day automatic scans in bounded batches.
 - Internal and external links, image URLs, redirect destinations, and HTTP status reporting.
-- SSRF-aware URL validation, private and reserved IP blocking, request timeouts, and response-size limits.
+- SSRF-aware URL validation, private and reserved external-destination blocking, same-origin local-site checks, request timeouts, and response-size limits.
 - Search, status filters, pagination, rechecks, inline URL editing, unlinking, result dismissal, and CSV export.
-- Unlimited scan-summary history with broken-link trends and configurable scan exclusions; clear history without deleting current results.
+- Unlimited scan-summary history with broken-link trends and configurable scan exclusions; browse history in bounded pages and clear it without deleting current results.
 - Reviewed bulk link replacements with proposed URLs, preview, and explicit confirmation.
-- Scan-aware dashboard controls, safe result clearing, and direct email support.
+- Scan-aware dashboard controls, clearable scan-history summaries, and direct email support.
 - Admin settings and uninstall cleanup.
 
 ## Installation
@@ -33,7 +33,7 @@ vendor/bin/phpcs --standard=phpcs.xml.dist
 vendor/bin/phpunit
 ```
 
-See [readme.txt](readme.txt) and [changelog.md](changelog.md). The plugin uses WordPress HTTP APIs and makes requests only when a scan or recheck is run. Requested URLs disclose ordinary HTTP request metadata to their host.
+See [readme.txt](readme.txt) and [changelog.md](changelog.md). The plugin uses WordPress HTTP APIs and makes requests only when a scan or recheck is run. The host of each checked URL receives a normal HTTP request, including the WordPress server's IP address and standard request metadata; UrlSniff does not upload scan reports to a third-party service.
 
 Bulk replacements are not guessed automatically: enter the proposed URL, review the preview, and explicitly apply the changes.
 
