@@ -75,7 +75,22 @@
 			}
 		}
 	};
+	const formatNumber = (value) => (Number(value) || 0).toLocaleString();
+	const updateStats = (stats) => {
+		if (!stats) return;
+		['total', 'broken', 'healthy'].forEach((key) => {
+			const element = document.querySelector(`[data-urlsniff-stat="${key}"]`);
+			if (element) element.textContent = formatNumber(stats[key]);
+		});
+		const note = document.querySelector('.urlsniff-stat-note');
+		if (note) {
+			const other = Number(stats.other) || 0;
+			note.hidden = other === 0;
+			note.textContent = config.strings.includesInconclusive.replace('%s', formatNumber(other));
+		}
+	};
 	const currentFilters = () => ({
+		view: document.querySelector('.urlsniff-history-body') ? 'history' : 'dashboard',
 		page: document.querySelector('.urlsniff-pagination .current')?.textContent || new URL(window.location.href).searchParams.get('paged') || '1',
 		s: document.querySelector('#urlsniff-search')?.value || '',
 		status: document.querySelector('.urlsniff-toolbar select[name="status"]')?.value || ''
@@ -105,6 +120,11 @@
 			interrupted: `Scan interrupted · ${done} of ${total} posts completed`
 		};
 		label.textContent = labels[state.status] || labels.ready;
+		const latestMeta = document.querySelector('.urlsniff-latest-meta');
+		if (latestMeta) {
+			if (state.active) latestMeta.textContent = config.strings.scanInProgress;
+			else if (state.finished_label) latestMeta.textContent = config.strings.latestFinished.replace('%s', state.finished_label);
+		}
 		if (state.history_error) setMessage(state.history_error);
 		else if (state.schedule_error) setMessage(state.schedule_error);
 		else if (state.status === 'interrupted' && state.error) setMessage(state.error);
@@ -387,6 +407,7 @@
 	};
 	const updateSnapshot = (snapshot) => {
 		if (!snapshot) return;
+		updateStats(snapshot.stats);
 		closeActionMenu(false);
 		const resultsSection = document.querySelector('.urlsniff-results');
 		if (resultsSection) {

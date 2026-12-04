@@ -1,6 +1,6 @@
 # UrlSniff User Guide
 
-UrlSniff 1.0.0 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.0.0.
+UrlSniff 1.1.0 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.1.0.
 
 ## Requirements
 
@@ -92,9 +92,13 @@ Rechecks use the WordPress server to request the URL and do not change the post 
 
 The export contains the current result set, not just the visible page or filtered rows. Its columns are URL, final URL, content title, post ID, type, HTTP status, result, error, and checked-at time in UTC. Export is unavailable during an active scan; results from an interrupted scan may still be available to export.
 
+## Dashboard statistics
+
+The dashboard shows three cards for the latest scan: **Total Results**, **Broken** and **Healthy**. They count stored results regardless of search and filter. Results that are neither broken nor healthy (errors, blocked, redirect problems) are counted in the total and noted as inconclusive.
+
 ## Scan history
 
-The **Scan history** section stores summary counts for completed and interrupted scans. It includes the finish time, status, completed/total content items, result count, broken count, change from the next older summary when available, and error count. Historical URLs and result rows are not stored in history.
+Open **UrlSniff → Scan History** (its own page) to see scan history. It stores summary counts for completed and interrupted scans. It includes the finish time, status, completed/total content items, result count, broken count, change from the next older summary when available, and error count. Historical URLs and result rows are not stored in history.
 
 1. The newest summaries appear first.
 2. Select **Load older scans** to view more summaries. History is kept without a fixed retention limit and loaded in pages.
@@ -128,7 +132,7 @@ WP-Cron is triggered by WordPress activity and may not run on time on a quiet si
 
 Checks run from your WordPress server using the WordPress HTTP API. The host of each checked URL receives a normal HTTP request, including the server's IP address and standard request metadata. UrlSniff does not upload scan reports to a third-party service.
 
-Private and reserved external destinations are blocked to reduce server-side request forgery risk. UrlSniff can check URLs belonging to the configured WordPress site's own origin, including local development installations, but this does not allow other private destinations. Redirects are checked one destination at a time and are subject to the same safety checks.
+Private and reserved external destinations are blocked to reduce server-side request forgery risk. UrlSniff resolves each hostname itself with a short timeout, requires every resolved IPv4/IPv6 address to be public, and connects only to those validated addresses. This needs the PHP cURL extension and no HTTP proxy; otherwise checks show as Blocked and no request is sent. A domain that does not exist is shown as Broken. UrlSniff can check URLs belonging to the configured WordPress site's own origin, including local development installations, but this does not allow other private destinations. Redirects are checked one destination at a time and are subject to the same safety checks.
 
 ## Troubleshooting
 

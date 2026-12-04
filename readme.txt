@@ -3,7 +3,7 @@ Contributors: urlsniff
 Tags: broken links, link checker, site health, audit
 Requires at least: 6.2
 Requires PHP: 8.0
-Stable tag: 1.0.0
+Stable tag: 1.1.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -23,7 +23,9 @@ Features include:
 * Exact URL, domain, URL-prefix, and post-ID scan exclusions.
 * Reviewed bulk link replacements: enter proposed URLs, preview the selected edits, then explicitly apply them.
 * Scan-aware controls, clearable scan-history summaries, and dashboard email support.
-* Request timeouts, limited response reads, redirect caps, and checks against private or reserved IP addresses.
+* Dashboard with Total Results, Broken and Healthy cards for the latest scan, plus a separate Scan History page.
+* SSRF protection: hostname validation, DNS lookups with a hard timeout, IPv4/IPv6 public-address validation, and requests pinned to the validated addresses (cURL required).
+* Request timeouts, limited response reads, and redirect caps.
 
 == Installation ==
 
@@ -70,6 +72,15 @@ Starting a new manual scan replaces current results after confirmation when resu
 Contact hello.codedbyabdullah@gmail.com for support by email. Support covers installation and configuration questions, clarification of documented features, and investigation of reproducible UrlSniff bugs. Custom development and issues caused by hosting or unrelated third-party products are outside the plugin's support scope.
 
 == Changelog ==
+
+= 1.1.0 =
+* Security: resolve hostnames with a hard DNS timeout and a 60-second cache, validate every IPv4/IPv6 answer, and pin the HTTP request to the validated addresses so DNS rebinding cannot reach private networks. Requests are not sent if pinning is unavailable (no cURL, or an HTTP proxy).
+* Security: add hostname length and syntax validation; block numeric-shorthand hosts (for example 2130706433), IPv4-mapped/NAT64/6to4 IPv6 forms, carrier-grade NAT and other reserved ranges.
+* Fix: percent-encoded characters in replacement URLs were stripped by edit and bulk-fix; CSV export now also neutralises cells starting with a tab or carriage return.
+* Fix: dashboard page numbers beyond the last page no longer show an empty table.
+* Change: a domain that does not exist (NXDOMAIN) is now reported as Broken instead of Blocked.
+* UI: new Total Results / Broken / Healthy cards driven by stored results, plugin icon in the header, page navigation, and a dedicated Scan History page. Existing history data is unchanged.
+* Tests: SSRF, DNS, statistics, history, AJAX permission and nonce tests; PHPUnit now discovers the test files.
 
 = 1.0.0 =
 * Add selectable daily, weekly, and 30-day automatic scans.

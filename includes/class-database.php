@@ -206,6 +206,40 @@ final class Database {
 	}
 
 	/**
+	 * Count the saved results of the latest scan, straight from the results table.
+	 *
+	 * Healthy results are those that returned a successful HTTP status. Everything that is neither broken nor
+	 * healthy (errors, blocked destinations, redirect problems) is reported as "other" so totals always add up.
+	 *
+	 * @return array{total:int,broken:int,healthy:int,other:int}
+	 */
+	public static function get_result_stats() {
+		global $wpdb;
+		$rows  = $wpdb->get_results(
+			$wpdb->prepare( 'SELECT status,COUNT(*) AS item_count FROM %i GROUP BY status', self::table_name() ),
+			ARRAY_A
+		);
+		$stats = array(
+			'total'   => 0,
+			'broken'  => 0,
+			'healthy' => 0,
+			'other'   => 0,
+		);
+		foreach ( (array) $rows as $row ) {
+			$count           = absint( $row['item_count'] );
+			$stats['total'] += $count;
+			if ( 'broken' === $row['status'] ) {
+				$stats['broken'] += $count;
+			} elseif ( 'ok' === $row['status'] ) {
+				$stats['healthy'] += $count;
+			} else {
+				$stats['other'] += $count;
+			}
+		}
+		return $stats;
+	}
+
+	/**
 	 * Delete all scan history rows.
 	 *
 	 * @return int|\WP_Error

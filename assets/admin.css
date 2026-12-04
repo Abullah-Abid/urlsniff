@@ -36,3 +36,33 @@
 .urlsniff-action-dialog-error{margin:8px 0 0;color:#b42318}
 .urlsniff-action-dialog .urlsniff-dialog-danger{background:#b42318;border-color:#b42318;color:#fff}
 .urlsniff-action-dialog .urlsniff-dialog-danger:hover{background:#8f1b13;border-color:#8f1b13;color:#fff}
+
+/* 1.1.0: header with icon, page navigation, statistics cards, history page. */
+.urlsniff-brand{display:flex;align-items:center;gap:20px;min-width:0}
+.urlsniff-logo{display:block;flex:0 0 64px;width:64px;height:64px;object-fit:contain;border-radius:14px}
+.urlsniff-header h1{margin:0 0 6px}
+.urlsniff-header .urlsniff-subtitle{margin:0;color:#68758a;font-size:14px}
+.urlsniff-header .urlsniff-eyebrow{margin:0 0 4px}
+.urlsniff-nav{margin:0 0 24px}
+.urlsniff-section-heading{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 16px;margin:0 0 14px}
+.urlsniff-section-heading h2{margin:0;font-size:18px}
+.urlsniff-latest-meta{margin:0;color:#68758a;font-size:13px}
+.urlsniff-latest{margin:0 0 28px}
+.urlsniff-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.urlsniff-stat{display:flex;align-items:center;gap:18px;box-sizing:border-box;min-height:112px;padding:22px 24px;border:1px solid #e1e7ef;border-radius:12px;background:#fff;box-shadow:0 1px 2px #1720330d}
+.urlsniff-stat-icon{display:flex;align-items:center;justify-content:center;flex:0 0 64px;width:64px;height:64px;border-radius:16px;background:#eaf2fb;color:#246bb2}
+.urlsniff-stat-icon svg{display:block;width:34px;height:34px}
+.urlsniff-stat-body{display:flex;flex-direction:column;min-width:0}
+.urlsniff-stat-value{font-size:34px;font-weight:700;line-height:1.1;color:#172033;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.urlsniff-stat-label{margin-top:4px;color:#526174;font-size:14px;font-weight:600}
+.urlsniff-stat-note{margin-top:4px;color:#68758a;font-size:12px}
+.urlsniff-stat-note[hidden]{display:none}
+.urlsniff-stat-broken .urlsniff-stat-icon{background:#fff0ee;color:#b42318}
+.urlsniff-stat-broken .urlsniff-stat-value{color:#b42318}
+.urlsniff-stat-healthy .urlsniff-stat-icon{background:#e9f7ef;color:#147442}
+.urlsniff-stat-healthy .urlsniff-stat-value{color:#147442}
+.urlsniff-history-page .urlsniff-history{margin-top:0}
+.urlsniff-wrap .button,.urlsniff-wrap .button-primary{min-height:32px}
+@media(max-width:1100px){.urlsniff-stats{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}}
+@media(max-width:782px){.urlsniff-brand{align-items:flex-start;gap:14px}.urlsniff-logo{flex-basis:52px;width:52px;height:52px}.urlsniff-header h1{font-size:22px}.urlsniff-stats{grid-template-columns:1fr}.urlsniff-stat{min-height:96px;padding:18px}.urlsniff-stat-value{font-size:30px}.urlsniff-nav{display:flex;flex-wrap:wrap;gap:4px}}
+@media(prefers-reduced-motion:no-preference){.urlsniff-stat{transition:box-shadow .15s ease}.urlsniff-stat:hover{box-shadow:0 4px 14px #17203314}}
