@@ -215,6 +215,7 @@ final class Admin {
 	 */
 	public function history_page() {
 		$this->authorize();
+		check_ajax_referer( 'urlsniff_action', 'nonce' );
 		$before_id = sanitize_text_field( wp_unslash( $_POST['before'] ?? '' ) );
 		if ( ! is_scalar( $before_id ) || ! preg_match( '/^[1-9][0-9]*$/D', (string) $before_id ) ) {
 			wp_send_json_error( array( 'message' => __( 'The history cursor is invalid.', 'urlsniff' ) ), 400 );
@@ -261,6 +262,7 @@ final class Admin {
 	 */
 	public function bulk_fix() {
 		$this->authorize();
+		check_ajax_referer( 'urlsniff_action', 'nonce' );
 		// The payload is JSON; every decoded field is validated individually below. Text-field sanitizing would corrupt percent-encoded URLs.
 		$raw_fixes = isset( $_POST['fixes'] ) && is_string( $_POST['fixes'] ) ? wp_unslash( $_POST['fixes'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 		if ( '' === $raw_fixes || strlen( $raw_fixes ) > 65536 ) {
@@ -627,6 +629,7 @@ final class Admin {
 	 */
 	public function edit_url() {
 		$this->authorize();
+		check_ajax_referer( 'urlsniff_action', 'nonce' );
 		$id      = $this->posted_result_id();
 		$raw_url = isset( $_POST['url'] ) && is_string( $_POST['url'] ) ? trim( wp_unslash( $_POST['url'] ) ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized by esc_url_raw() below; sanitize_text_field() would strip percent-encoded characters.
 		if ( ! $id || '' === $raw_url || strlen( $raw_url ) > 2048 ) {
@@ -762,11 +765,14 @@ final class Admin {
 			return;
 		}
 		global $wpdb;
-		$table             = Database::table_name();
-		$page              = max( 1, absint( wp_unslash( $_GET['paged'] ?? 1 ) ) );
-		$per_page          = 20;
-		$search            = sanitize_text_field( wp_unslash( $_GET['s'] ?? '' ) );
-		$status            = sanitize_key( wp_unslash( $_GET['status'] ?? '' ) );
+		$table = Database::table_name();
+		// Read-only list filters (page number, search, status): no state is changed, so no nonce applies.
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended
+		$page     = max( 1, absint( wp_unslash( $_GET['paged'] ?? 1 ) ) );
+		$per_page = 20;
+		$search   = sanitize_text_field( wp_unslash( $_GET['s'] ?? '' ) );
+		$status   = sanitize_key( wp_unslash( $_GET['status'] ?? '' ) );
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 		$status            = in_array( $status, array( 'ok', 'broken', 'error', 'blocked', 'redirect_error' ), true ) ? $status : '';
 		$like              = '%' . $wpdb->esc_like( $search ) . '%';
 		$total             = (int) $wpdb->get_var(
@@ -1379,7 +1385,7 @@ endforeach; if ( empty( $history['rows'] ) ) :
 			}
 			$row_count = count( $rows );
 		} while ( 500 === $row_count );
-		fclose( $output );
+		fclose( $output ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the php://output stream opened above; WP_Filesystem does not apply to HTTP output.
 		exit;
 	}
 	/**

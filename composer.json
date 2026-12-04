@@ -1,13 +1,16 @@
 {
   "name": "urlsniff/urlsniff",
-  "description": "Broken Link & Image Auditor for WordPress",
-  "license": "GPL-2.0-or-later",
+  "description": "Privacy-first WordPress broken link auditor",
   "type": "wordpress-plugin",
-  "require": { "php": ">=8.0" },
+  "license": "GPL-2.0-or-later",
+  "require": {
+    "php": ">=8.0"
+  },
   "require-dev": {
     "dealerdirect/phpcodesniffer-composer-installer": "^1.0",
     "phpunit/phpunit": "^9.6",
-    "wp-coding-standards/wpcs": "^3.0"
+    "wp-coding-standards/wpcs": "^3.0",
+    "yoast/phpunit-polyfills": "^2.0"
   },
   "config": {
     "allow-plugins": {
@@ -16,6 +19,8 @@
   },
   "scripts": {
     "lint": "phpcs --standard=phpcs.xml.dist",
-    "test": "phpunit"
+    "test": "phpunit",
+    "test:standalone": "php tests/standalone/run.php",
+    "build": "bash bin/build.sh"
   }
 }

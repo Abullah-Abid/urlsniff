@@ -4,6 +4,9 @@
 	<file>.</file>
 	<arg name="extensions" value="php"/>
 	<exclude-pattern>vendor/*</exclude-pattern>
+	<!-- Warnings stay visible in the report; only errors fail the run. The plugin uses its own custom tables,
+	     so most WordPress.DB.DirectDatabaseQuery warnings are expected (see README "Code quality notes"). -->
+	<config name="ignore_warnings_on_exit" value="1"/>
 	<rule ref="WordPress"/>
 	<rule ref="WordPress.NamingConventions.PrefixAllGlobals">
 		<properties><property name="prefixes" type="array"><element value="urlsniff"/><element value="URLSNIFF"/></property></properties>

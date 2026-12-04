@@ -5,6 +5,11 @@
  * @package UrlSniff
  */
 
+// The WordPress test suite needs the Yoast PHPUnit Polyfills (installed by `composer install`).
+if ( ! getenv( 'WP_TESTS_PHPUNIT_POLYFILLS_PATH' ) && is_dir( dirname( __DIR__ ) . '/vendor/yoast/phpunit-polyfills' ) ) {
+	putenv( 'WP_TESTS_PHPUNIT_POLYFILLS_PATH=' . dirname( __DIR__ ) . '/vendor/yoast/phpunit-polyfills' );
+}
+
 $urlsniff_tests_dir = getenv( 'WP_TESTS_DIR' );
 if ( ! $urlsniff_tests_dir ) {
 	$urlsniff_tests_dir = '/tmp/wordpress-tests-lib';

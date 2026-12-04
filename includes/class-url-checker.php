@@ -36,6 +36,13 @@ final class Url_Checker {
 	const DNS_CACHE_PREFIX    = 'urlsniff_dns_';
 
 	/**
+	 * Set when a transport ignored the DNS pin; later pinned requests are refused for this process.
+	 *
+	 * @var bool
+	 */
+	private static $pinning_failed = false;
+
+	/**
 	 * IPv4 ranges that are never valid public destinations.
 	 */
 	const BLOCKED_IPV4 = array(
@@ -129,8 +136,14 @@ final class Url_Checker {
 		if ( ! $is_ip && self::has_private_suffix( $host ) ) {
 			return new \WP_Error( 'urlsniff_private_host', __( 'Private network hosts are blocked.', 'urlsniff' ) );
 		}
-		/** This filter is documented in wp-includes/http.php. */
-		$allowed_ports = (array) apply_filters( 'http_allowed_safe_ports', array( 80, 443, 8080 ), $host, $url );
+		/**
+		 * Filters the destination ports UrlSniff may request.
+		 *
+		 * @param int[]  $ports Allowed ports.
+		 * @param string $host Hostname.
+		 * @param string $url Full URL.
+		 */
+		$allowed_ports = (array) apply_filters( 'urlsniff_allowed_ports', array( 80, 443, 8080 ), $host, $url );
 		if ( ! in_array( $port, array_map( 'intval', $allowed_ports ), true ) ) {
 			return new \WP_Error( 'urlsniff_blocked_port', __( 'The URL port is not allowed.', 'urlsniff' ) );
 		}
@@ -741,33 +754,46 @@ final class Url_Checker {
 		if ( empty( $prepared['pin'] ) ) {
 			return wp_remote_request( $prepared['request_url'], $args );
 		}
-		$supported = self::pinning_supported( $prepared['request_url'], $args );
+		$supported = self::pinning_supported( $prepared['request_url'] );
 		if ( is_wp_error( $supported ) ) {
 			return $supported;
 		}
-		$state     = new \stdClass();
-		$state->ch = null;
-		$apply     = static function ( $handle ) use ( $prepared, $state ) {
+		$state            = new \stdClass();
+		$state->ch        = null;
+		$state->real_send = false;
+		$apply            = static function ( $handle ) use ( $prepared, $state ) {
 			$state->ch = $handle;
 			self::pin_handle( $handle, $prepared['host'], $prepared['port'], $prepared['pin'] );
+		};
+		// Runs last: if nobody short-circuited the request, a real transport will send it.
+		$observe   = static function ( $preempt ) use ( $state ) {
+			$state->real_send = false === $preempt;
+			return $preempt;
 		};
 		$only_curl = static function () {
 			return array( 'curl' );
 		};
 		add_action( 'http_api_curl', $apply, PHP_INT_MAX, 1 );
+		add_filter( 'pre_http_request', $observe, PHP_INT_MAX );
 		add_filter( 'http_api_transports', $only_curl, PHP_INT_MAX );
 		try {
 			$response = wp_remote_request( $prepared['request_url'], $args );
 		} finally {
 			remove_action( 'http_api_curl', $apply, PHP_INT_MAX );
+			remove_filter( 'pre_http_request', $observe, PHP_INT_MAX );
 			remove_filter( 'http_api_transports', $only_curl, PHP_INT_MAX );
+		}
+		if ( $state->real_send && ! $state->ch instanceof \CurlHandle ) {
+			// A request went out through a transport that did not apply the pin: discard it and refuse further requests.
+			self::$pinning_failed = true;
+			return new \WP_Error( 'urlsniff_pinning_unavailable', __( 'The HTTP transport did not allow DNS pinning, so the result was discarded and further requests are blocked.', 'urlsniff' ) );
 		}
 		if ( is_wp_error( $response ) || ! $state->ch instanceof \CurlHandle ) {
 			return $response;
 		}
 		// Defence in depth: confirm the socket really connected to one of the validated addresses.
 		try {
-			$peer = curl_getinfo( $state->ch, CURLINFO_PRIMARY_IP );
+			$peer = curl_getinfo( $state->ch, CURLINFO_PRIMARY_IP ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_getinfo -- Read-only check of the connected peer on the handle WordPress exposes via http_api_curl.
 		} catch ( \Throwable $e ) {
 			$peer = '';
 		}
@@ -801,20 +827,16 @@ final class Url_Checker {
 	/**
 	 * Confirm this server can guarantee DNS pinning; otherwise the request must not be sent.
 	 *
+	 * Uses the Requests library bundled with WordPress 6.2+ (the transport behind the WordPress HTTP API), so it
+	 * works with both the legacy WP_Http_Curl transport (WordPress < 6.4) and the Requests cURL transport.
+	 *
 	 * @param string $url Request URL.
-	 * @param array  $args Request arguments.
 	 * @return true|\WP_Error
 	 */
-	private static function pinning_supported( $url, $args ) {
-		$error = new \WP_Error( 'urlsniff_pinning_unavailable', __( 'Safe DNS pinning is unavailable on this server (cURL is required and HTTP proxies are not supported), so the request was not sent.', 'urlsniff' ) );
-		if ( ! function_exists( 'curl_init' ) || ! defined( 'CURLOPT_RESOLVE' ) || ! class_exists( '\WP_Http_Curl' ) ) {
-			return $error;
-		}
-		/** This filter is documented in wp-includes/class-wp-http.php. */
-		if ( ! apply_filters( 'use_curl_transport', true, $args ) || ! \WP_Http_Curl::test( $args ) ) {
-			return $error;
-		}
-		if ( class_exists( '\WP_HTTP_Proxy' ) ) {
+	private static function pinning_supported( $url ) {
+		$error     = new \WP_Error( 'urlsniff_pinning_unavailable', __( 'Safe DNS pinning is unavailable on this server (cURL is required and HTTP proxies are not supported), so the request was not sent.', 'urlsniff' ) );
+		$available = ! self::$pinning_failed && function_exists( 'curl_init' ) && defined( 'CURLOPT_RESOLVE' ) && class_exists( '\WpOrg\Requests\Transport\Curl' ) && \WpOrg\Requests\Transport\Curl::test();
+		if ( $available && class_exists( '\WP_HTTP_Proxy' ) ) {
 			$proxy = new \WP_HTTP_Proxy();
 			/**
 			 * Filters whether UrlSniff may send requests through the configured HTTP proxy.
@@ -823,25 +845,31 @@ final class Url_Checker {
 			 * @param bool $allow Whether to allow proxied requests.
 			 */
 			if ( $proxy->is_enabled() && $proxy->send_through_proxy( $url ) && ! apply_filters( 'urlsniff_allow_proxied_requests', false ) ) {
-				return $error;
+				$available = false;
 			}
 		}
-		return true;
+		/**
+		 * Filters whether DNS pinning is available. Intended for tests and hosts with unusual transports.
+		 * Returning true cannot force pinning: a transport that does not apply the pin is still detected and discarded.
+		 *
+		 * @param bool $available Whether pinning is available.
+		 */
+		return apply_filters( 'urlsniff_pinning_available', $available ) ? true : $error;
 	}
 
 	/**
 	 * Check whether an address is in a list, comparing normalised binary forms.
 	 *
 	 * @param string   $ip Address.
-	 * @param string[] $list Addresses.
+	 * @param string[] $addresses Addresses.
 	 * @return bool
 	 */
-	private static function ip_in_list( $ip, $list ) {
+	private static function ip_in_list( $ip, $addresses ) {
 		if ( ! self::is_ip( $ip ) ) {
 			return false;
 		}
 		$packed = inet_pton( $ip );
-		foreach ( $list as $candidate ) {
+		foreach ( $addresses as $candidate ) {
 			if ( self::is_ip( $candidate ) && inet_pton( $candidate ) === $packed ) {
 				return true;
 			}
