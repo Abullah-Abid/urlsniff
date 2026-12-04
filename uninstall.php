@@ -1,13 +1,17 @@
 <?php
-/** Remove UrlSniff data only when the site administrator uninstalls the plugin. */
+/**
+ * Remove UrlSniff data only when the site administrator uninstalls the plugin.
+ *
+ * @package UrlSniff
+ */
 
 if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 	exit;
 }
 
 global $wpdb;
-$wpdb->query( 'DROP TABLE IF EXISTS ' . $wpdb->prefix . 'urlsniff_results' );
-$wpdb->query( 'DROP TABLE IF EXISTS ' . $wpdb->prefix . 'urlsniff_scan_history' );
+$wpdb->query( $wpdb->prepare( 'DROP TABLE IF EXISTS %i', $wpdb->prefix . 'urlsniff_results' ) );
+$wpdb->query( $wpdb->prepare( 'DROP TABLE IF EXISTS %i', $wpdb->prefix . 'urlsniff_scan_history' ) );
 delete_option( 'urlsniff_db_version' );
 delete_option( 'urlsniff_settings' );
 delete_option( 'urlsniff_schedule_error' );

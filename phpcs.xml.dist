@@ -2,8 +2,8 @@
 <ruleset name="UrlSniff">
 	<description>WordPress Coding Standards for UrlSniff.</description>
 	<file>.</file>
+	<arg name="extensions" value="php"/>
 	<exclude-pattern>vendor/*</exclude-pattern>
-	<exclude-pattern>tests/*</exclude-pattern>
 	<rule ref="WordPress"/>
 	<rule ref="WordPress.NamingConventions.PrefixAllGlobals">
 		<properties><property name="prefixes" type="array"><element value="urlsniff"/><element value="URLSNIFF"/></property></properties>

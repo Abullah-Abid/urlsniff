@@ -8,6 +8,8 @@
  * Author: Muhammad Abdullah
  * License: GPL-2.0-or-later
  * Text Domain: urlsniff
+ *
+ * @package UrlSniff
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -19,10 +21,10 @@ define( 'URLSNIFF_FILE', __FILE__ );
 define( 'URLSNIFF_DIR', plugin_dir_path( __FILE__ ) );
 define( 'URLSNIFF_URL', plugin_dir_url( __FILE__ ) );
 
-require_once URLSNIFF_DIR . 'includes/class-urlsniff-database.php';
-require_once URLSNIFF_DIR . 'includes/class-urlsniff-url-checker.php';
-require_once URLSNIFF_DIR . 'includes/class-urlsniff-scanner.php';
-require_once URLSNIFF_DIR . 'includes/class-urlsniff-admin.php';
+require_once URLSNIFF_DIR . 'includes/class-database.php';
+require_once URLSNIFF_DIR . 'includes/class-url-checker.php';
+require_once URLSNIFF_DIR . 'includes/class-scanner.php';
+require_once URLSNIFF_DIR . 'includes/class-admin.php';
 
 register_activation_hook( __FILE__, array( 'UrlSniff\\Database', 'activate' ) );
 register_deactivation_hook( __FILE__, array( 'UrlSniff\\Scanner', 'deactivate' ) );
