@@ -12,7 +12,7 @@ UrlSniff is a lightweight, privacy-first WordPress plugin for auditing broken li
 
 - Daily, weekly, or 30-day automatic scans in bounded batches.
 - Internal and external links, image URLs, redirect destinations, and HTTP status reporting.
-- SSRF-aware URL validation with timed DNS lookups, IPv4/IPv6 private-range blocking, DNS-pinned requests, same-origin local-site checks, request timeouts, and response-size limits.
+- SSRF-aware URL validation with bounded UDP DNS lookups, IPv4/IPv6 private-range blocking, DNS-pinned requests, same-origin local-site checks, request timeouts, and response-size limits. If UDP DNS is unavailable, the native resolver uses the host operating system's timeout behavior.
 - Search, status filters, pagination, rechecks, inline URL editing, unlinking, result dismissal, and CSV export.
 - Unlimited scan-summary history with broken-link trends and configurable scan exclusions; browse history in bounded pages and clear it without deleting current results.
 - Reviewed bulk link replacements with proposed URLs, preview, and explicit confirmation.
@@ -33,7 +33,7 @@ vendor/bin/phpcs --standard=phpcs.xml.dist
 vendor/bin/phpunit
 ```
 
-See [readme.txt](readme.txt) and [changelog.md](changelog.md). The plugin uses WordPress HTTP APIs and makes requests only when a scan or recheck is run. The host of each checked URL receives a normal HTTP request, including the WordPress server's IP address and standard request metadata; UrlSniff does not upload scan reports to a third-party service.
+See [readme.txt](readme.txt) and [changelog.md](changelog.md). The release ZIP includes the changelog as `CHANGELOG.md`. The plugin makes requests only when a scan or recheck is run. The host of each checked URL receives a normal HTTP request, including the WordPress server's IP address and standard request metadata; UrlSniff does not upload scan reports to a third-party service.
 
 Bulk replacements are not guessed automatically: enter the proposed URL, review the preview, and explicitly apply the changes.
 

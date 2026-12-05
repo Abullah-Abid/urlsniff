@@ -1,8 +1,13 @@
 # Changelog
 
+## 1.1.1
+
+- WPBay resubmission: bound built-in UDP DNS queries, cache successful DNS answers briefly, validate every resolved address consistently, and reject overlong hostnames.
+- Keep DNS-pinned requests fail-closed when the required transport is unavailable; revalidate redirect destinations before requesting them.
+
 ## 1.1.0
 
-- Security: resolve hostnames with a hard DNS timeout and a 60-second cache, validate every IPv4/IPv6 answer, and pin the HTTP request to the validated addresses so DNS rebinding cannot reach private networks. Requests are not sent if pinning is unavailable (no cURL, or an HTTP proxy).
+- Security: use bounded UDP DNS lookups with a 60-second cache, validate every IPv4/IPv6 answer, and pin the HTTP request to the validated addresses so DNS rebinding cannot reach private networks. If UDP DNS is unavailable, the native resolver uses the host operating system's timeout behavior. Requests are not sent if pinning is unavailable (no cURL, or an HTTP proxy).
 - Security: add hostname length and syntax validation; block numeric-shorthand hosts (for example 2130706433), IPv4-mapped/NAT64/6to4 IPv6 forms, carrier-grade NAT and other reserved ranges.
 - Fix: percent-encoded characters in replacement URLs were stripped by edit and bulk-fix; CSV export now also neutralises cells starting with a tab or carriage return.
 - Fix: dashboard page numbers beyond the last page no longer show an empty table.

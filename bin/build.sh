@@ -6,7 +6,8 @@ version=$(grep -m1 -E '^ \* Version:' urlsniff.php | sed -E 's/.*Version:[[:spac
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/urlsniff" dist
-cp -r urlsniff.php uninstall.php readme.txt changelog.md USER-GUIDE.md LICENSE includes assets "$stage/urlsniff/"
+cp -r urlsniff.php uninstall.php readme.txt USER-GUIDE.md LICENSE includes assets "$stage/urlsniff/"
+cp changelog.md "$stage/urlsniff/CHANGELOG.md"
 rm -f "dist/urlsniff-$version.zip"
 (cd "$stage" && zip -qr "$OLDPWD/dist/urlsniff-$version.zip" urlsniff)
 echo "dist/urlsniff-$version.zip"

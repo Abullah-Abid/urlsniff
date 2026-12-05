@@ -685,7 +685,7 @@ final class Admin {
 		$changed   = false;
 		while ( $processor->next_tag() ) {
 			$tag = strtolower( (string) $processor->get_tag() );
-			if ( ( 'image' === $row->link_type && 'IMG' !== $tag ) || ( 'link' === $row->link_type && 'A' !== $tag ) ) {
+			if ( ( 'image' === $row->link_type && 'img' !== $tag ) || ( 'link' === $row->link_type && 'a' !== $tag ) ) {
 				continue;
 			}
 			$value = $processor->get_attribute( $attribute );

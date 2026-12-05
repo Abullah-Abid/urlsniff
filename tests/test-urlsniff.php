@@ -596,7 +596,7 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 	 * @return void
 	 */
 	public function test_large_scans_process_in_bounded_cursor_batches() {
-		self::factory()->post->create_many( 60, array( 'post_content' => 'Plain text without links.' ) );
+		self::factory()->post->create_many( 200, array( 'post_content' => 'Plain text without links.' ) );
 		$scanner = \UrlSniff\Scanner::instance();
 		$scanner->start();
 		$state = get_option( 'urlsniff_scan_state' );
@@ -734,16 +734,29 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 	 * @return void
 	 */
 	public function test_uninstall_removes_options_and_table() {
+		global $wpdb;
 		\UrlSniff\Database::activate();
 		if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 			define( 'WP_UNINSTALL_PLUGIN', true );
 		}
-		require dirname( __DIR__ ) . '/uninstall.php';
+		// The WordPress test case rewrites DROP TABLE into DROP TEMPORARY TABLE, which cannot drop the real table
+		// created when the plugin loaded. Disable that rewrite so uninstall.php runs exactly as in production.
+		remove_filter( 'query', array( $this, '_drop_temporary_tables' ) );
+		try {
+			require dirname( __DIR__ ) . '/uninstall.php';
+			$history_table = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', \UrlSniff\Database::history_table_name() ) );
+			$results_table = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', \UrlSniff\Database::table_name() ) );
+		} finally {
+			add_filter( 'query', array( $this, '_drop_temporary_tables' ) );
+		}
 		$this->assertFalse( get_option( 'urlsniff_settings' ) );
 		$this->assertFalse( get_option( 'urlsniff_db_version' ) );
 		$this->assertFalse( get_option( 'urlsniff_scan_state' ) );
 		$this->assertFalse( get_option( 'urlsniff_scan_lock' ) );
 		$this->assertFalse( get_option( 'urlsniff_deactivation_requested' ) );
-		$this->assertNotSame( \UrlSniff\Database::history_table_name(), $GLOBALS['wpdb']->get_var( $GLOBALS['wpdb']->prepare( 'SHOW TABLES LIKE %s', \UrlSniff\Database::history_table_name() ) ) );
+		$this->assertNotSame( \UrlSniff\Database::history_table_name(), $history_table );
+		$this->assertNotSame( \UrlSniff\Database::table_name(), $results_table );
+		// Recreate the tables so later tests in the suite still have them.
+		\UrlSniff\Database::activate();
 	}
 }

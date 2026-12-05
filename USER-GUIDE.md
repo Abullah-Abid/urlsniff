@@ -1,6 +1,6 @@
 # UrlSniff User Guide
 
-UrlSniff 1.1.0 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.1.0.
+UrlSniff 1.1.1 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.1.1.
 
 ## Requirements
 
