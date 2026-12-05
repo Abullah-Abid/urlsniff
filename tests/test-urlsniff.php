@@ -12,6 +12,29 @@
  */
 class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 	/**
+	 * Resolve example hosts without real DNS so the suite is hermetic.
+	 *
+	 * @return void
+	 */
+	public function set_up() {
+		parent::set_up();
+		add_filter( 'urlsniff_dns_resolver', array( $this, 'fake_dns' ), 10, 2 );
+		add_filter( 'urlsniff_dns_cache_ttl', '__return_zero' );
+	}
+
+	/**
+	 * Fake resolver: every host resolves to a documentation-independent public address.
+	 *
+	 * @param mixed  $result Existing result.
+	 * @param string $host Hostname.
+	 * @return array
+	 */
+	public function fake_dns( $result, $host ) {
+		unset( $result, $host );
+		return array( '93.184.216.34' );
+	}
+
+	/**
 	 * Verify extraction of unique HTTP links and images.
 	 *
 	 * @return void

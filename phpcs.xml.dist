@@ -4,10 +4,19 @@
 	<file>.</file>
 	<arg name="extensions" value="php"/>
 	<exclude-pattern>vendor/*</exclude-pattern>
-	<!-- Warnings stay visible in the report; only errors fail the run. The plugin uses its own custom tables,
-	     so most WordPress.DB.DirectDatabaseQuery warnings are expected (see README "Code quality notes"). -->
-	<config name="ignore_warnings_on_exit" value="1"/>
 	<rule ref="WordPress"/>
+	<!-- UrlSniff stores data in its own custom tables, which WordPress has no API for, and scan data changes
+	     constantly so caching it would show stale results. Every query is still checked by the
+	     WordPress.DB.PreparedSQL* sniffs (all values go through $wpdb->prepare()). Only the three
+	     "direct query / no caching / schema change" notices are excluded, and only for the files that own those
+	     tables. uninstall.php drops the plugin's own tables, and tests clean up their fixtures directly. -->
+	<rule ref="WordPress.DB.DirectDatabaseQuery">
+		<exclude-pattern>/includes/class-admin\.php</exclude-pattern>
+		<exclude-pattern>/includes/class-database\.php</exclude-pattern>
+		<exclude-pattern>/includes/class-scanner\.php</exclude-pattern>
+		<exclude-pattern>/uninstall\.php</exclude-pattern>
+		<exclude-pattern>/tests/*</exclude-pattern>
+	</rule>
 	<rule ref="WordPress.NamingConventions.PrefixAllGlobals">
 		<properties><property name="prefixes" type="array"><element value="urlsniff"/><element value="URLSNIFF"/></property></properties>
 	</rule>

@@ -21,7 +21,7 @@ jobs:
           --health-retries=5
     strategy:
       matrix:
-        php: ['8.0', '8.2']
+        php: ['8.0', '8.2', '8.3']
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
@@ -30,10 +30,13 @@ jobs:
           tools: composer:v2
           coverage: none
       - run: composer install --no-interaction --prefer-dist
+      - run: composer validate --strict
+      - run: find . -name '*.php' -not -path './vendor/*' -print0 | xargs -0 -n1 php -l
+      - run: composer test:standalone
       - run: composer lint
       - name: Set up WordPress PHPUnit
         run: |
-          curl -fsSL https://raw.githubusercontent.com/WordPress/wordpress-develop/trunk/tests/phpunit/bin/install-wp-tests.sh -o /tmp/install-wp-tests.sh
+          curl -fsSL https://raw.githubusercontent.com/wp-cli/scaffold-command/main/templates/install-wp-tests.sh -o /tmp/install-wp-tests.sh
           bash /tmp/install-wp-tests.sh wordpress_test root root 127.0.0.1 latest
       - run: composer test
         env:

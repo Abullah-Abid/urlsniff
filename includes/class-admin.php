@@ -765,13 +765,11 @@ final class Admin {
 			return;
 		}
 		global $wpdb;
-		$table = Database::table_name();
-		// Read-only list filters (page number, search, status): no state is changed, so no nonce applies.
-		// phpcs:disable WordPress.Security.NonceVerification.Recommended
-		$page     = max( 1, absint( wp_unslash( $_GET['paged'] ?? 1 ) ) );
+		$table    = Database::table_name();
+		$page     = max( 1, absint( wp_unslash( $_GET['paged'] ?? 1 ) ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only list filter; no state is changed.
 		$per_page = 20;
-		$search   = sanitize_text_field( wp_unslash( $_GET['s'] ?? '' ) );
-		$status   = sanitize_key( wp_unslash( $_GET['status'] ?? '' ) );
+		$search   = sanitize_text_field( wp_unslash( $_GET['s'] ?? '' ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only list filter.
+		$status   = sanitize_key( wp_unslash( $_GET['status'] ?? '' ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only list filter.
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 		$status            = in_array( $status, array( 'ok', 'broken', 'error', 'blocked', 'redirect_error' ), true ) ? $status : '';
 		$like              = '%' . $wpdb->esc_like( $search ) . '%';

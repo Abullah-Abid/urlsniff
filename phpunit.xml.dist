@@ -1,4 +1,9 @@
 <?xml version="1.0"?>
 <phpunit bootstrap="tests/bootstrap.php" colors="true">
-	<testsuites><testsuite name="UrlSniff"><directory>tests</directory></testsuite></testsuites>
+	<testsuites>
+		<testsuite name="UrlSniff">
+			<directory prefix="test-" suffix=".php">tests</directory>
+			<exclude>tests/standalone</exclude>
+		</testsuite>
+	</testsuites>
 </phpunit>
