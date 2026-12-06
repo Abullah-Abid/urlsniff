@@ -1,15 +1,38 @@
 # UrlSniff User Guide
 
-UrlSniff 1.1.1 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.1.1.
+UrlSniff 1.2.0 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.2.0.
 
 ## Requirements
 
 - WordPress 6.2 or newer.
 - PHP 8.0 or newer.
 - An account with permission to manage WordPress settings (normally an Administrator account).
-- PHP's DOM extension, which UrlSniff uses to read links and image URLs from content.
+- **PHP DOM extension** (`ext-dom`), which UrlSniff uses to read links and image URLs from content.
+- **PHP cURL extension** with SSL support, which UrlSniff uses to connect only to addresses it has validated.
+- **A direct outbound connection** from the WordPress server to the URLs being checked (no HTTP proxy configured in WordPress through `WP_PROXY_HOST`).
 - WordPress scheduled tasks (WP-Cron) for background scans and automatic scans. WP-Cron must be able to run for a scan to keep progressing.
-- Outbound HTTP access from the WordPress server to the URLs being checked.
+
+### Hosting requirements and what happens when one is missing
+
+Most hosts provide PHP DOM and PHP cURL by default. UrlSniff checks these requirements on its dashboard and settings pages and shows a **Hosting requirement** notice for each one that is not met. The notices use the exact wording below.
+
+**PHP DOM missing.** The notice reads:
+
+> UrlSniff needs the PHP DOM extension (ext-dom, usually provided by the php-xml package) to read links and images from your content. Ask your host to enable it.
+
+Without DOM, UrlSniff cannot read your content, so it does not start a manual or scheduled scan and keeps your existing results. If DOM becomes unavailable while a scan is running, the scan is marked **Interrupted** and the results saved so far are kept.
+
+**PHP cURL missing.** The notice reads:
+
+> UrlSniff needs the PHP cURL extension (with SSL support for HTTPS links) to check links safely. Until it is available, every check is shown as Blocked and no request is sent. Ask your host to enable PHP cURL.
+
+**HTTP proxy configured.** The notice reads:
+
+> WordPress is configured to send requests through an HTTP proxy (WP_PROXY_HOST). UrlSniff needs a direct outbound connection so each check connects only to the addresses it validated. Checks that would use the proxy are shown as Blocked and are not sent. Ask your host for direct outbound HTTP/HTTPS access.
+
+Why a proxy matters: when WordPress sends a request through a proxy, the proxy (not your server) decides which address to connect to. UrlSniff then cannot guarantee that the connection goes to the public address it validated, which is the protection against requests to private networks (server-side request forgery and DNS rebinding). Rather than send a request it cannot confine, UrlSniff records the check as **Blocked**. Hosts listed in `WP_PROXY_BYPASS_HOSTS` do not use the proxy and are checked normally. To check all URLs, remove the proxy setting or ask your host for direct outbound HTTP/HTTPS access.
+
+A **Blocked** result caused by a missing requirement means no request was sent to that URL. It does not mean the URL is broken. Once the requirement is met, run a new scan or recheck the URL.
 
 ## Install and activate UrlSniff
 
@@ -31,11 +54,17 @@ Activation creates UrlSniff's database tables and default settings. Deactivating
 
 If there are no existing result rows, UrlSniff starts without asking for confirmation. A new scan replaces the previous current results; scan-history summaries are kept separately.
 
+Your previous results are replaced only once the new scan has actually been scheduled. If the scan cannot start (for example because PHP DOM is missing or WordPress cannot schedule the background task), UrlSniff shows the reason and keeps the previous results on the dashboard and in CSV export.
+
 ### What a scan checks
 
 UrlSniff reads content in public post types whose status is **Published** or **Private**. It checks URLs found in standard link (`<a href>`) and image (`<img src>`) elements. It does not crawl every page of your public site or inspect every possible URL-bearing element.
 
 Each scan processes a limited number of items per background request. The **URLs per background batch** setting can be set from 1 to 5; the plugin caps each request to five URL checks. Progress counts content items processed, not the number of links discovered.
+
+Relative links and images (for example `image.jpg`, `../guide/`, `?page=2` or `/about/`) are resolved against the address of the post or page that contains them, the same way a browser resolves them.
+
+Each background request also works within a time limit that covers DNS lookups, redirects and requests together. UrlSniff saves its progress and schedules the next batch before that limit is reached, so a slow site or slow DNS server does not stop the scan. A URL that cannot be finished within the limit is retried once in the next batch and, if it still cannot finish, is recorded as **Error** with the message "UrlSniff could not finish checking this URL within its time limit."
 
 ## Understand scan results
 
@@ -48,7 +77,7 @@ Common result statuses:
 - **OK**: The checked URL returned a 2xx or 3xx HTTP response after UrlSniff followed any supported redirects.
 - **Broken**: The final response was HTTP 404 or 410.
 - **Error**: The check could not establish that the URL works or is broken, for example because of a request failure or another HTTP status.
-- **Blocked**: UrlSniff refused to request a private or reserved destination for safety.
+- **Blocked**: UrlSniff did not send the request, either because the destination is private or reserved, or because a hosting requirement (PHP cURL, a direct connection) is not met. See **Hosting requirements**.
 - **Redirect error**: A redirect destination was missing or the redirect limit was reached.
 
 A non-404/410 response, such as a 403, rate limit, or server error, is not automatically classified as a broken link. Open the URL separately if you need to investigate further.
@@ -58,11 +87,13 @@ A non-404/410 response, such as a 403, rate limit, or server error, is not autom
 On a desktop, right-click a result row to open its actions. You can also focus a row with the keyboard and press **Shift+F10**. On a mobile screen, use the action buttons shown in each result card.
 
 - **Recheck** checks that URL again and refreshes the result. The row is temporarily disabled while the check runs. Rechecking does not change the URL in your post.
-- **Edit URL** lets you replace a matching link URL in the associated post or page. The old result is removed; run another scan to check the replacement.
+- **Edit URL** lets you replace a matching link URL in the associated post or page. Only references in that post that resolve to the result's URL are changed. The old result is removed; run another scan to check the replacement.
 - **Unlink** removes the link's `href` attribute while keeping its text. This action is available for links, not images.
 - **Dismiss** removes the result from UrlSniff only. It does not change the link in your content, so a later scan can find it again.
 
 These actions are unavailable while a scan is active. Editing actions also require permission to edit the associated post.
+
+Results saved by UrlSniff 1.1.1 or earlier resolved relative links against the site's home address. For those older results, **Edit URL**, **Unlink** and bulk fixes change a relative link only when both the old and the new resolution agree; otherwise UrlSniff asks you to run a new scan first and leaves the content unchanged. Absolute links are not affected.
 
 ### Review several replacements
 
@@ -124,7 +155,7 @@ Ignore rules apply to future scans; they do not automatically remove results alr
 
 ## Automatic scans and background processing
 
-When an automatic frequency is selected and saved, UrlSniff schedules scans through WordPress. Scheduled scans replace the current result set when they start, while adding a summary to scan history. A scheduled scan is skipped if another scan is still active.
+When an automatic frequency is selected and saved, UrlSniff schedules scans through WordPress. Scheduled scans replace the current result set when they start, while adding a summary to scan history. A scheduled scan is skipped if another scan is still active, and it does not replace your results if it cannot start (for example when PHP DOM is missing).
 
 WP-Cron is triggered by WordPress activity and may not run on time on a quiet site. If scans or automatic schedules are delayed, ask your hosting provider about keeping WordPress scheduled tasks running. UrlSniff does not configure a server cron job for you.
 
@@ -132,7 +163,7 @@ WP-Cron is triggered by WordPress activity and may not run on time on a quiet si
 
 Checks run from your WordPress server using the WordPress HTTP API. The host of each checked URL receives a normal HTTP request, including the server's IP address and standard request metadata. UrlSniff does not upload scan reports to a third-party service.
 
-Private and reserved external destinations are blocked to reduce server-side request forgery risk. UrlSniff resolves each hostname itself with a short timeout, requires every resolved IPv4/IPv6 address to be public, and connects only to those validated addresses. This needs the PHP cURL extension and no HTTP proxy; otherwise checks show as Blocked and no request is sent. A domain that does not exist is shown as Broken. UrlSniff can check URLs belonging to the configured WordPress site's own origin, including local development installations, but this does not allow other private destinations. Redirects are checked one destination at a time and are subject to the same safety checks.
+Private and reserved external destinations are blocked to reduce server-side request forgery risk. UrlSniff resolves each hostname itself with a short timeout, requires every resolved IPv4/IPv6 address to be public, and connects only to those validated addresses. The connection is pinned to those addresses before any network request is made, for the first request and for every redirect; if the pin cannot be installed and confirmed, the request is not sent. This needs the PHP cURL extension and a direct connection (no HTTP proxy); otherwise checks show as Blocked and no request is sent (see **Hosting requirements**). A domain that does not exist is shown as Broken. UrlSniff can check URLs belonging to the configured WordPress site's own origin, including local development installations, but this does not allow other private destinations. Redirects are checked one destination at a time and are subject to the same safety checks.
 
 ## Troubleshooting
 
@@ -147,6 +178,8 @@ Read the dashboard notice for the reported error. Check that WordPress scheduled
 ### A URL is shown as Blocked
 
 UrlSniff blocks private and reserved destinations as a security measure. A local URL is allowed only when it belongs to the configured WordPress site's origin. Do not disable this protection to test an unrelated private host.
+
+If many or all URLs are Blocked, look for a **Hosting requirement** notice on the UrlSniff dashboard. A missing PHP cURL extension or an HTTP proxy blocks checks without sending any request. Fix the requirement, then start a new scan.
 
 ### A working URL is shown as Error
 

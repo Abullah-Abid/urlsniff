@@ -3,7 +3,7 @@ Contributors: urlsniff
 Tags: broken links, link checker, site health, audit
 Requires at least: 6.2
 Requires PHP: 8.0
-Stable tag: 1.1.1
+Stable tag: 1.2.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -24,8 +24,20 @@ Features include:
 * Reviewed bulk link replacements: enter proposed URLs, preview the selected edits, then explicitly apply them.
 * Scan-aware controls, clearable scan-history summaries, and dashboard email support.
 * Dashboard with Total Results, Broken and Healthy cards for the latest scan, plus a separate Scan History page.
-* SSRF protection: hostname validation, bounded UDP DNS lookups, IPv4/IPv6 public-address validation, and requests pinned to the validated addresses (cURL required). If UDP DNS is unavailable, the native resolver uses the host operating system's timeout behavior.
+* SSRF protection: hostname validation, bounded UDP DNS lookups, IPv4/IPv6 public-address validation, and requests pinned to the validated addresses before any connection is made (cURL and a direct connection required). If UDP DNS is unavailable, the native resolver is used only when enough of the check's time budget remains.
 * Request timeouts, limited response reads, and redirect caps.
+
+== Requirements ==
+
+UrlSniff needs the following on the web server. Most hosts provide them by default; UrlSniff shows a "Hosting requirement" notice on its dashboard and settings pages for any that is missing.
+
+* WordPress 6.2 or newer and PHP 8.0 or newer.
+* PHP DOM extension (ext-dom). If it is missing, the notice reads: "UrlSniff needs the PHP DOM extension (ext-dom, usually provided by the php-xml package) to read links and images from your content. Ask your host to enable it." Scans do not start and existing results are kept.
+* PHP cURL extension with SSL support. If it is missing, the notice reads: "UrlSniff needs the PHP cURL extension (with SSL support for HTTPS links) to check links safely. Until it is available, every check is shown as Blocked and no request is sent. Ask your host to enable PHP cURL."
+* A direct outbound HTTP/HTTPS connection from the server (no HTTP proxy configured through WP_PROXY_HOST). If a proxy is configured, the notice reads: "WordPress is configured to send requests through an HTTP proxy (WP_PROXY_HOST). UrlSniff needs a direct outbound connection so each check connects only to the addresses it validated. Checks that would use the proxy are shown as Blocked and are not sent. Ask your host for direct outbound HTTP/HTTPS access."
+* WP-Cron (or a system cron calling WordPress cron) so background batches and automatic scans keep running.
+
+Why a proxy blocks checks: with a proxy, the proxy chooses which address to connect to, so UrlSniff cannot guarantee that the connection goes only to the public address it validated. To protect your server and network from server-side request forgery, UrlSniff does not send such requests. Hosts listed in WP_PROXY_BYPASS_HOSTS are checked normally.
 
 == Installation ==
 
@@ -38,6 +50,12 @@ Features include:
 = Why do some checks show as blocked? =
 
 UrlSniff blocks private or reserved external destinations to reduce server-side request forgery risk. It can check a local WordPress site's own same-origin URLs, including localhost, when that origin matches the configured site URL. This exception does not allow other private hosts or redirects to private destinations.
+
+Checks are also shown as Blocked, without any request being sent, when PHP cURL is missing or WordPress is configured to use an HTTP proxy. Blocked does not mean the URL is broken. See Requirements, fix the reported requirement, then start a new scan.
+
+= How are relative links resolved? =
+
+Relative links and images are resolved against the address of the post or page that contains them, as a browser would. Results saved by UrlSniff 1.1.1 or earlier were resolved against the site home address; run a new scan to refresh them before editing their relative links.
 
 = How do background scans run? =
 
@@ -72,6 +90,16 @@ Starting a new manual scan replaces current results after confirmation when resu
 Contact hello.codedbyabdullah@gmail.com for support by email. Support covers installation and configuration questions, clarification of documented features, and investigation of reproducible UrlSniff bugs. Custom development and issues caused by hosting or unrelated third-party products are outside the plugin's support scope.
 
 == Changelog ==
+
+= 1.2.0 =
+* Security: DNS pinning is installed and confirmed on the cURL handle before any connection is made, for the first request and for every redirect. The request is forced onto the cURL transport; if the pin cannot be installed or confirmed, or another transport would be used, the handle is disabled and nothing is sent. IP-literal URLs and same-site local URLs are pinned too. Peer-address verification after the request remains as a secondary check.
+* Security: requests are never sent through an HTTP proxy. The `urlsniff_allow_proxied_requests` filter has been removed; checks that would use a proxy are shown as Blocked.
+* Fix: relative links and images are resolved against the address of the post that contains them (RFC 3986), instead of the site home address. Edit URL, Unlink and bulk fixes use the same base, so they change only the intended references. Results saved by earlier versions are kept and marked; edits to their relative links are refused unless the old and new resolutions agree (database version 3 adds a `url_resolution` column).
+* Fix: manual and scheduled scans check for PHP DOM before replacing results and show an actionable message. If DOM disappears mid-scan, the scan is marked interrupted and the results saved so far are kept.
+* Fix: previous results are kept until the new scan's first background batch has been scheduled. The first schedule and the state change happen under the scan lock; if scheduling fails, the previous results remain on the dashboard and in CSV export.
+* Fix: each check works within one elapsed-time budget covering DNS lookups (including the native-resolver fallback), redirects and requests. Background batches checkpoint progress before every check and schedule their continuation before the worker's time runs out; an interrupted worker resumes from the last checkpoint. New filters: `urlsniff_check_time_budget`, `urlsniff_batch_time_budget`, `urlsniff_native_dns_min_time`, `urlsniff_dom_available`.
+* Docs: hosting requirements (PHP DOM, PHP cURL with SSL, direct outbound connection) are listed in the readme and user guide, with the impact of a proxy and the exact dashboard messages.
+
 
 = 1.1.1 =
 * WPBay resubmission: bound built-in UDP DNS queries, cache successful DNS answers briefly, validate every resolved address consistently, and reject overlong hostnames.
