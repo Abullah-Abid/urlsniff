@@ -22,7 +22,8 @@ UrlSniff is a lightweight, privacy-first WordPress plugin for auditing broken li
 ## Hosting requirements
 
 - PHP DOM extension (`ext-dom`) to read links and images from content.
-- PHP cURL extension with SSL support, used to pin each connection to the validated addresses.
+- PHP cURL extension with SSL support and libcurl 7.59.0 or newer, used to pin each connection to the validated addresses.
+- PHP `max_execution_time` of at least 10 seconds, or unlimited (30 seconds or more recommended). A scan whose batches repeatedly have no time to check any URL is stopped with a clear error and its saved results are kept.
 - A direct outbound HTTP/HTTPS connection. If WordPress uses an HTTP proxy (`WP_PROXY_HOST`), checks that would go through it are shown as Blocked and are not sent, because a proxy chooses the destination address itself.
 - WP-Cron for background batches.
 

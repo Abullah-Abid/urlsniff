@@ -56,6 +56,18 @@ final class Scanner {
 	const MAX_ITEM_ATTEMPTS = 2;
 
 	/**
+	 * Smallest PHP max_execution_time, in seconds, that leaves a batch time for one check after the safety margin.
+	 * With a lower limit no batch could ever make progress, so the scan is interrupted with an explanation.
+	 */
+	const MIN_WORKER_TIME = 10;
+
+	/**
+	 * Consecutive batches that may end without starting a check or advancing the scan before it is interrupted. This
+	 * catches hosts whose WordPress/cron startup uses most of max_execution_time, leaving no time for any check.
+	 */
+	const MAX_IDLE_BATCHES = 3;
+
+	/**
 	 * Get the scanner singleton.
 	 *
 	 * @return self
@@ -275,6 +287,9 @@ final class Scanner {
 	/**
 	 * Replace the previous audit with a new scan whose first batch is already enqueued. Caller holds the scan lock.
 	 *
+	 * Steps that only add data run first (the previous scan's history summary, then the new state, confirmed by
+	 * reading it back). The previous results are deleted last; if that fails, the previous state is restored.
+	 *
 	 * @param array  $previous Previous scan state.
 	 * @param string $scan_id New scan identifier.
 	 * @param int    $total Number of content items to scan.
@@ -299,13 +314,6 @@ final class Scanner {
 				}
 			}
 		}
-		if ( false === $wpdb->query( $wpdb->prepare( 'DELETE FROM %i', Database::table_name() ) ) ) {
-			return new \WP_Error( 'urlsniff_clear_failed', __( 'Previous results could not be cleared. The scan was not started.', 'urlsniff' ) );
-		}
-		if ( ! empty( $previous['scan_id'] ) && $previous['scan_id'] !== $scan_id ) {
-			// Pending batches of the replaced scan would exit on their own; remove them anyway.
-			wp_clear_scheduled_hook( self::BATCH_HOOK, array( (string) $previous['scan_id'] ) );
-		}
 		$state = array(
 			'scan_id'       => $scan_id,
 			'active'        => $total > 0,
@@ -322,11 +330,95 @@ final class Scanner {
 			'last_activity' => time(),
 			'finished'      => $total > 0 ? 0 : time(),
 		);
+		// Write the new state first and confirm it by reading it back from the database. If it cannot be saved,
+		// nothing else has changed yet: the previous results and state are still in place.
+		$original = get_option( self::STATE_OPTION, null );
+		update_option( self::STATE_OPTION, $state, false );
+		if ( ! $this->state_is( $state ) ) {
+			return new \WP_Error( 'urlsniff_state_save_failed', __( 'The new scan could not be saved, so it was not started. Your previous results were kept.', 'urlsniff' ) );
+		}
+		if ( false === $wpdb->query( $wpdb->prepare( 'DELETE FROM %i', Database::table_name() ) ) ) {
+			// Put the previous state back so the previous audit is shown exactly as before.
+			if ( null === $original ) {
+				delete_option( self::STATE_OPTION );
+			} else {
+				update_option( self::STATE_OPTION, $original, false );
+			}
+			return new \WP_Error( 'urlsniff_clear_failed', __( 'Previous results could not be cleared, so the new scan was not started. Your previous results were kept.', 'urlsniff' ) );
+		}
+		if ( ! empty( $previous['scan_id'] ) && $previous['scan_id'] !== $scan_id ) {
+			// Pending batches of the replaced scan would exit on their own; remove them anyway.
+			wp_clear_scheduled_hook( self::BATCH_HOOK, array( (string) $previous['scan_id'] ) );
+		}
 		if ( 0 === $total ) {
 			$this->record_history( $state );
+			update_option( self::STATE_OPTION, $state, false );
 		}
-		update_option( self::STATE_OPTION, $state, false );
 		return true;
+	}
+
+	/**
+	 * Whether the scan state stored in the database (not the object cache) equals the given state.
+	 *
+	 * @param array $state Expected state.
+	 * @return bool
+	 */
+	private function state_is( $state ) {
+		global $wpdb;
+		self::flush_state_cache();
+		$stored = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name=%s', $wpdb->options, self::STATE_OPTION ) );
+		return is_string( $stored ) && maybe_unserialize( $stored ) === $state;
+	}
+
+	/**
+	 * Drop cached copies of the scan state so the next read comes from the database.
+	 *
+	 * @return void
+	 */
+	private static function flush_state_cache() {
+		wp_cache_delete( self::STATE_OPTION, 'options' );
+		$alloptions = wp_cache_get( 'alloptions', 'options' );
+		if ( is_array( $alloptions ) && isset( $alloptions[ self::STATE_OPTION ] ) ) {
+			wp_cache_delete( 'alloptions', 'options' );
+		}
+	}
+
+	/**
+	 * Save the scan state only while this batch still holds the scan lock.
+	 *
+	 * The update and the lock check are one SQL statement, so a batch whose lock expired and was taken over by a newer
+	 * scan cannot overwrite that scan's state.
+	 *
+	 * @param array  $state Scan state.
+	 * @param string $lock Lock value held by this batch.
+	 * @return bool False when the lock is no longer held or the state could not be saved; the batch must stop.
+	 */
+	private function write_state( $state, $lock ) {
+		global $wpdb;
+		$value   = maybe_serialize( $state );
+		$updated = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i AS s INNER JOIN %i AS l ON l.option_name=%s AND l.option_value LIKE %s SET s.option_value=%s WHERE s.option_name=%s',
+				$wpdb->options,
+				$wpdb->options,
+				self::LOCK_OPTION,
+				$wpdb->esc_like( Database::lock_token( $lock ) ) . '|%',
+				$value,
+				self::STATE_OPTION
+			)
+		);
+		self::flush_state_cache();
+		if ( false === $updated ) {
+			return false;
+		}
+		if ( $updated > 0 ) {
+			return true;
+		}
+		// Zero rows: the value was unchanged, the state row is missing, or the lock was lost.
+		if ( ! Database::lock_held( $lock ) ) {
+			return false;
+		}
+		return $this->state_is( $state ) || ( update_option( self::STATE_OPTION, $state, false ) && $this->state_is( $state ) );
 	}
 
 	/**
@@ -390,25 +482,40 @@ final class Scanner {
 			if ( empty( $state['active'] ) || '' === $scan_id || ! hash_equals( (string) ( $state['scan_id'] ?? '' ), $scan_id ) ) {
 				return;
 			}
+			$limit = (int) ini_get( 'max_execution_time' );
+			if ( $limit > 0 && $limit < self::MIN_WORKER_TIME ) {
+				// No batch could ever start a check, so stop instead of rescheduling an empty batch forever.
+				$this->interrupt(
+					$state,
+					/* translators: 1: PHP max_execution_time in seconds, 2: minimum seconds UrlSniff needs. */
+					sprintf( __( 'PHP\'s max_execution_time (%1$d seconds) is too short for UrlSniff\'s background checks, which need at least %2$d seconds. Ask your host to raise it, then start a new scan.', 'urlsniff' ), $limit, self::MIN_WORKER_TIME )
+				);
+				$this->finish_batch( $state, $lock, $scan_id, false, false );
+				return;
+			}
 			$deadline = $started + $budget;
 			// Schedule the continuation before any network work. If this worker is killed, the continuation runs after
 			// the lock expires and resumes from the last checkpoint saved below.
 			$watchdog = $this->schedule_batch( $scan_id, (int) ceil( $budget ) + self::LOCK_GRACE + 15 );
 			if ( is_wp_error( $watchdog ) ) {
 				$this->interrupt( $state, $watchdog->get_error_message() );
-				$this->record_history( $state );
-				update_option( self::STATE_OPTION, $state, false );
+				$this->finish_batch( $state, $lock, $scan_id, false, false );
 				return;
 			}
 			$settings = wp_parse_args( get_option( 'urlsniff_settings', array() ), Database::default_settings() );
 			// Keep each cron request bounded even when the user selects a larger batch.
 			$batch_size          = min( 5, max( 1, absint( $settings['batch_size'] ) ) );
 			$settings['timeout'] = min( 8, max( 3, absint( $settings['timeout'] ) ) );
-			$post_types          = array_map( 'sanitize_key', $state['post_types'] ?? array( 'post', 'page' ) );
-			$requests            = 0;
-			$work_units          = 0;
-			$progressed          = false;
-			$continue_soon       = false;
+			// The operating system resolver cannot be time-limited, so background batches never use it.
+			$settings['native_dns'] = false;
+			$post_types             = array_map( 'sanitize_key', $state['post_types'] ?? array( 'post', 'page' ) );
+			$requests               = 0;
+			$work_units             = 0;
+			$progressed             = false;
+			$continue_soon          = false;
+			$started_check          = false;
+			$advanced_items         = false;
+			$done_at_start          = absint( $state['done'] ?? 0 );
 			while ( $requests < $batch_size && $work_units < ( $batch_size * 25 ) ) {
 				if ( empty( $state['current_post'] ) ) {
 					$post_id = $this->get_next_post_id( absint( $state['cursor'] ), $post_types );
@@ -424,7 +531,8 @@ final class Scanner {
 					}
 					++$work_units;
 					$post  = get_post( $post_id );
-					$items = $post ? self::extract_links( $post->post_content, self::reference_base( $post ) ) : array();
+					$base  = self::reference_base( $post );
+					$items = $post ? self::extract_links( $post->post_content, $base ) : array();
 					if ( is_wp_error( $items ) ) {
 						// The current post stays unprocessed and every result saved so far is kept.
 						$this->interrupt( $state, self::dom_message() . ' ' . __( 'The scan was interrupted; results saved so far were kept. Start a new scan after the extension is enabled.', 'urlsniff' ) );
@@ -434,7 +542,9 @@ final class Scanner {
 					$state['items']        = $items;
 					$state['item_cursor']  = 0;
 					$state['attempt']      = 0;
-					$progressed            = true;
+					// Saved with every result of this post, so a later edit can confirm the post address is unchanged.
+					$state['base'] = $base;
+					$progressed    = true;
 				}
 				if ( $state['item_cursor'] >= count( $state['items'] ) ) {
 					$state['cursor']       = absint( $state['current_post'] );
@@ -442,6 +552,7 @@ final class Scanner {
 					$state['items']        = array();
 					$state['item_cursor']  = 0;
 					$state['attempt']      = 0;
+					unset( $state['base'] );
 					++$state['done'];
 					$progressed = true;
 					continue;
@@ -452,6 +563,7 @@ final class Scanner {
 					++$state['item_cursor'];
 					$state['attempt'] = 0;
 					$progressed       = true;
+					$advanced_items   = true;
 					continue;
 				}
 				$attempt = absint( $state['attempt'] ?? 0 );
@@ -469,10 +581,14 @@ final class Scanner {
 						break;
 					}
 					// Checkpoint: if this worker dies during the check, the next run retries this same URL.
+					$started_check          = true;
 					$state['attempt']       = $attempt + 1;
 					$state['status']        = 'scanning';
 					$state['last_activity'] = time();
-					update_option( self::STATE_OPTION, $state, false );
+					if ( ! $this->write_state( $state, $lock ) ) {
+						// The scan lock was taken over by a newer request: stop without writing anything else.
+						return;
+					}
 					$settings['deadline'] = $deadline;
 					$result               = Url_Checker::check( $item['url'], $settings, self::is_internal( $item['url'] ) );
 					if ( ! empty( $result['deferred'] ) && $state['attempt'] < self::MAX_ITEM_ATTEMPTS ) {
@@ -482,7 +598,16 @@ final class Scanner {
 					}
 				}
 				unset( $result['deferred'] );
-				if ( ! Database::save_result( $state['current_post'], $item, $result ) ) {
+				// Items queued by UrlSniff 1.1.1 (before an update during a scan) have no base: they were resolved
+				// against the home URL and are saved as legacy results.
+				$item['url_resolution'] = isset( $state['base'] ) ? Database::URL_RESOLUTION : 0;
+				$item['base']           = isset( $state['base'] ) ? (string) $state['base'] : '';
+				$item['scan_id']        = $scan_id;
+				$saved                  = Database::save_result( $state['current_post'], $item, $result, $lock );
+				if ( is_wp_error( $saved ) && 'urlsniff_scan_ownership_lost' === $saved->get_error_code() ) {
+					return;
+				}
+				if ( is_wp_error( $saved ) ) {
 					$this->interrupt( $state, __( 'A result could not be saved. The scan stopped to avoid losing data.', 'urlsniff' ) );
 					break;
 				}
@@ -490,33 +615,73 @@ final class Scanner {
 				$state['attempt']       = 0;
 				$state['last_activity'] = time();
 				$progressed             = true;
+				$advanced_items         = true;
 				++$requests;
-				update_option( self::STATE_OPTION, $state, false );
-			}
-			if ( ! empty( $state['active'] ) && get_option( self::DEACTIVATION_OPTION ) ) {
-				$this->mark_active_scan_interrupted( $state );
-				delete_option( self::DEACTIVATION_OPTION );
-			}
-			// Replace the watchdog with the real continuation (or remove it when the scan has ended).
-			wp_clear_scheduled_hook( self::BATCH_HOOK, array( $scan_id ) );
-			if ( ! empty( $state['active'] ) ) {
-				$scheduled = $this->schedule_batch( $scan_id, $continue_soon ? 1 : 5 );
-				if ( is_wp_error( $scheduled ) ) {
-					$this->interrupt( $state, $scheduled->get_error_message() );
-				} else {
-					$state['status'] = 'scanning';
-					if ( $progressed ) {
-						$state['last_activity'] = time();
-					}
+				if ( ! $this->write_state( $state, $lock ) ) {
+					return;
 				}
 			}
-			if ( empty( $state['active'] ) && in_array( $state['status'] ?? '', array( 'completed', 'interrupted' ), true ) ) {
-				$this->record_history( $state );
+			if ( ! empty( $state['active'] ) && get_option( self::DEACTIVATION_OPTION ) ) {
+				$this->interrupt( $state, __( 'The plugin was deactivated before this scan finished.', 'urlsniff' ) );
+				delete_option( self::DEACTIVATION_OPTION );
 			}
-			update_option( self::STATE_OPTION, $state, false );
+			if ( ! empty( $state['active'] ) ) {
+				// A batch that neither started a check, moved past a URL (checked, skipped or recorded as an error) nor
+				// finished a post made no progress (merely loading the next post does not count, since no URL was
+				// processed). Slow startup can leave every batch without time to work, so a few in a row stop the scan
+				// instead of rescheduling forever.
+				$state['idle_batches'] = ( $started_check || $advanced_items || absint( $state['done'] ?? 0 ) > $done_at_start ) ? 0 : absint( $state['idle_batches'] ?? 0 ) + 1;
+				if ( $state['idle_batches'] >= self::MAX_IDLE_BATCHES ) {
+					$this->interrupt(
+						$state,
+						sprintf(
+							/* translators: 1: number of batches, 2: PHP max_execution_time in seconds (0 means unlimited), 3: minimum seconds UrlSniff needs. */
+							__( 'The scan stopped because %1$d background batches in a row had no time left to check any URL. This usually means PHP\'s max_execution_time (%2$d seconds; 0 means unlimited) is too short for this server\'s WordPress startup time. Ask your host to raise it to at least %3$d seconds (30 or more is recommended), then start a new scan. Results saved so far were kept.', 'urlsniff' ),
+							self::MAX_IDLE_BATCHES,
+							$limit,
+							self::MIN_WORKER_TIME
+						)
+					);
+					unset( $state['idle_batches'] );
+				}
+			}
+			$this->finish_batch( $state, $lock, $scan_id, $continue_soon, $progressed );
 		} finally {
 			$this->release_lock( $lock );
 		}
+	}
+
+	/**
+	 * End a batch: replace the watchdog with the real continuation, record history for a finished scan and save the
+	 * state. Nothing is scheduled or written once the scan lock has been taken over by a newer request.
+	 *
+	 * @param array  $state Scan state, updated in place.
+	 * @param string $lock Lock value held by this batch.
+	 * @param string $scan_id Scan identifier.
+	 * @param bool   $continue_soon Whether to continue after one second instead of five.
+	 * @param bool   $progressed Whether this batch made progress.
+	 * @return void
+	 */
+	private function finish_batch( &$state, $lock, $scan_id, $continue_soon, $progressed ) {
+		if ( ! Database::lock_held( $lock ) ) {
+			return;
+		}
+		wp_clear_scheduled_hook( self::BATCH_HOOK, array( $scan_id ) );
+		if ( ! empty( $state['active'] ) ) {
+			$scheduled = $this->schedule_batch( $scan_id, $continue_soon ? 1 : 5 );
+			if ( is_wp_error( $scheduled ) ) {
+				$this->interrupt( $state, $scheduled->get_error_message() );
+			} else {
+				$state['status'] = 'scanning';
+				if ( $progressed ) {
+					$state['last_activity'] = time();
+				}
+			}
+		}
+		if ( empty( $state['active'] ) && in_array( $state['status'] ?? '', array( 'completed', 'interrupted' ), true ) ) {
+			$this->record_history( $state );
+		}
+		$this->write_state( $state, $lock );
 	}
 
 	/**
@@ -638,6 +803,18 @@ final class Scanner {
 	public static function is_checkable_reference( $reference ) {
 		$reference = trim( (string) $reference );
 		return '' !== $reference && 0 !== strpos( $reference, '#' ) && ! preg_match( '/^(?:mailto|tel|javascript|data):/i', $reference );
+	}
+
+	/**
+	 * Whether a reference resolves the same way whatever the post's address: an absolute URL, a scheme-relative
+	 * URL ("//host/path") or a root-relative path ("/path"). Path-relative and query-only references do not.
+	 *
+	 * @param string $reference Raw href or src value.
+	 * @return bool
+	 */
+	public static function is_base_independent_reference( $reference ) {
+		$reference = trim( (string) $reference );
+		return 1 === preg_match( '#^(?:[a-z][a-z0-9+.\-]*:|/)#i', $reference );
 	}
 
 	/**
@@ -848,16 +1025,19 @@ final class Scanner {
 	public function recheck( $row ) {
 		$settings = wp_parse_args( get_option( 'urlsniff_settings', array() ), Database::default_settings() );
 		$result   = Url_Checker::check( $row->url, $settings, self::is_internal( $row->url ) );
-		if ( ! Database::save_result(
+		$saved    = Database::save_result(
 			$row->post_id,
 			array(
 				'url'            => $row->url,
 				'text'           => $row->link_text,
 				'type'           => $row->link_type,
 				'url_resolution' => absint( $row->url_resolution ?? 0 ),
+				'base'           => (string) ( $row->base_url ?? '' ),
+				'scan_id'        => (string) ( $row->scan_id ?? '' ),
 			),
 			$result
-		) ) {
+		);
+		if ( is_wp_error( $saved ) ) {
 			return new \WP_Error( 'urlsniff_recheck_save_failed', __( 'The URL was checked, but its result could not be saved.', 'urlsniff' ) );
 		}
 		return $result;
@@ -1024,7 +1204,8 @@ final class Scanner {
 	 */
 	private function release_lock( $lock ) {
 		global $wpdb;
-		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name=%s AND option_value=%s", self::LOCK_OPTION, maybe_serialize( $lock ) ) );
+		// Matched by token, so a lock this request no longer holds (taken over after expiry) is never released.
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name=%s AND option_value LIKE %s", self::LOCK_OPTION, $wpdb->esc_like( Database::lock_token( $lock ) ) . '|%' ) );
 		wp_cache_delete( self::LOCK_OPTION, 'options' );
 	}
 }

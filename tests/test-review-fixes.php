@@ -59,6 +59,9 @@ class UrlSniff_Review_Fixes_Test extends WP_Ajax_UnitTestCase {
 	 */
 	public function set_up() {
 		parent::set_up();
+		// The expected addresses assume this host, whatever WP_TESTS_DOMAIN the test library was installed with.
+		update_option( 'home', 'http://example.org' );
+		update_option( 'siteurl', 'http://example.org' );
 		global $wpdb;
 		$this->dns        = array();
 		$this->dns_delay  = 0.0;
@@ -224,7 +227,8 @@ class UrlSniff_Review_Fixes_Test extends WP_Ajax_UnitTestCase {
 	 * @param int    $post_id Post.
 	 * @param string $url URL.
 	 * @param string $status Status.
-	 * @param int    $resolution URL resolution marker.
+	 * @param int    $resolution URL resolution marker. Current rows also store the post address they were resolved
+	 *                           against, as a scan does; legacy rows (0) store none.
 	 * @param string $type Link type.
 	 * @return int
 	 */
@@ -237,6 +241,7 @@ class UrlSniff_Review_Fixes_Test extends WP_Ajax_UnitTestCase {
 				'text'           => 'Link',
 				'type'           => $type,
 				'url_resolution' => $resolution,
+				'base'           => $resolution >= Database::URL_RESOLUTION ? Scanner::reference_base( get_post( $post_id ) ) : '',
 			),
 			array(
 				'code'      => 'broken' === $status ? 404 : 200,

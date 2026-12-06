@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @package UrlSniff
  */
 final class Database {
-	const DB_VERSION     = '3';
+	const DB_VERSION     = '4';
 	const OPTION_VERSION = 'urlsniff_db_version';
 
 	/**
@@ -25,6 +25,12 @@ final class Database {
 	 * and earlier), 1 = against the post's permalink. Rows saved before 1.2.0 keep 0 after the upgrade.
 	 */
 	const URL_RESOLUTION = 1;
+
+	/**
+	 * Columns the results table must have before the schema version is recorded. If dbDelta() could not add one of
+	 * them, the version is left unchanged so the upgrade is retried on the next request.
+	 */
+	const REQUIRED_RESULT_COLUMNS = array( 'url_resolution', 'base_url', 'scan_id' );
 
 	/**
 	 * Get the result table name.
@@ -89,6 +95,8 @@ final class Database {
 			status varchar(20) NOT NULL DEFAULT 'pending',
 			error text NOT NULL,
 			url_resolution tinyint(3) unsigned NOT NULL DEFAULT 0,
+			base_url text NOT NULL,
+			scan_id varchar(36) NOT NULL DEFAULT '',
 			checked_at datetime NULL,
 			updated_at datetime NOT NULL,
 			PRIMARY KEY  (id),
@@ -114,7 +122,24 @@ final class Database {
 			KEY finished_at (finished_at)
 		) {$charset_collate};";
 		dbDelta( $history_sql );
-		update_option( self::OPTION_VERSION, self::DB_VERSION, false );
+		if ( self::schema_ready() ) {
+			update_option( self::OPTION_VERSION, self::DB_VERSION, false );
+		}
+	}
+
+	/**
+	 * Whether the results and history tables exist with every column this version writes.
+	 *
+	 * @return bool
+	 */
+	public static function schema_ready() {
+		global $wpdb;
+		$columns = $wpdb->get_col( $wpdb->prepare( 'SHOW COLUMNS FROM %i', self::table_name() ) );
+		if ( ! is_array( $columns ) || array_diff( self::REQUIRED_RESULT_COLUMNS, $columns ) ) {
+			return false;
+		}
+		$history = $wpdb->get_col( $wpdb->prepare( 'SHOW COLUMNS FROM %i', self::history_table_name() ) );
+		return is_array( $history ) && in_array( 'scan_id', $history, true );
 	}
 
 	/**
@@ -263,47 +288,146 @@ final class Database {
 	/**
 	 * Insert or update one URL result.
 	 *
-	 * @param int   $post_id WordPress post identifier.
-	 * @param array $item Extracted URL data.
-	 * @param array $check URL check result.
-	 * @return bool
+	 * When $owner is given (a background batch passes its scan-lock value), the row is written by the same SQL
+	 * statement that confirms the lock is still held by that batch. A batch whose lock expired and was taken over by
+	 * a newer scan therefore cannot write into the newer scan's results.
+	 *
+	 * @param int         $post_id WordPress post identifier.
+	 * @param array       $item Extracted URL data: url, text, type, and optionally url_resolution, base (the URL
+	 *                          relative references were resolved against) and scan_id.
+	 * @param array       $check URL check result.
+	 * @param string|null $owner Scan-lock value that must still be held, or null for an unconditional write.
+	 * @return true|\WP_Error
 	 */
-	public static function save_result( $post_id, $item, $check ) {
+	public static function save_result( $post_id, $item, $check, $owner = null ) {
 		global $wpdb;
 		$url        = esc_url_raw( $item['url'], array( 'http', 'https' ) );
 		$hash       = hash( 'sha256', $item['type'] . '|' . $url );
 		$now        = current_time( 'mysql', true );
-		$table      = self::table_name();
 		$resolution = isset( $item['url_resolution'] ) ? min( self::URL_RESOLUTION, absint( $item['url_resolution'] ) ) : self::URL_RESOLUTION;
-		// An existing row keeps its url_resolution: a recheck does not change how its URL was derived.
-		return false !== $wpdb->query(
+		$base       = isset( $item['base'] ) && is_string( $item['base'] ) ? esc_url_raw( $item['base'], array( 'http', 'https' ) ) : '';
+		$scan_id    = isset( $item['scan_id'] ) && is_string( $item['scan_id'] ) ? substr( sanitize_text_field( $item['scan_id'] ), 0, 36 ) : '';
+		$text       = sanitize_text_field( $item['text'] );
+		$final_url  = esc_url_raw( $check['final_url'] );
+		$status     = sanitize_key( $check['status'] );
+		$error      = sanitize_text_field( $check['error'] );
+		$code       = absint( $check['code'] );
+		// An existing row keeps its url_resolution, base_url and scan_id: a recheck does not change how its URL was
+		// derived or which scan found it.
+		if ( null === $owner ) {
+			$written = $wpdb->query(
+				$wpdb->prepare(
+					'INSERT INTO %i (post_id,url_hash,url,link_text,link_type,status_code,final_url,status,error,url_resolution,base_url,scan_id,checked_at,updated_at)
+					VALUES (%d,%s,%s,%s,%s,%d,%s,%s,%s,%d,%s,%s,%s,%s)
+					ON DUPLICATE KEY UPDATE url=%s,link_text=%s,link_type=%s,status_code=%d,final_url=%s,status=%s,error=%s,checked_at=%s,updated_at=%s',
+					self::table_name(),
+					$post_id,
+					$hash,
+					$url,
+					$text,
+					$item['type'],
+					$code,
+					$final_url,
+					$status,
+					$error,
+					$resolution,
+					$base,
+					$scan_id,
+					$now,
+					$now,
+					$url,
+					$text,
+					$item['type'],
+					$code,
+					$final_url,
+					$status,
+					$error,
+					$now,
+					$now
+				)
+			);
+			return false === $written ? self::save_error() : true;
+		}
+		$written = $wpdb->query(
 			$wpdb->prepare(
-				'INSERT INTO %i (post_id,url_hash,url,link_text,link_type,status_code,final_url,status,error,url_resolution,checked_at,updated_at)
-				VALUES (%d,%s,%s,%s,%s,%d,%s,%s,%s,%d,%s,%s)
+				'INSERT INTO %i (post_id,url_hash,url,link_text,link_type,status_code,final_url,status,error,url_resolution,base_url,scan_id,checked_at,updated_at)
+				SELECT %d,%s,%s,%s,%s,%d,%s,%s,%s,%d,%s,%s,%s,%s FROM DUAL
+				WHERE EXISTS (SELECT 1 FROM %i WHERE option_name=%s AND option_value LIKE %s)
 				ON DUPLICATE KEY UPDATE url=%s,link_text=%s,link_type=%s,status_code=%d,final_url=%s,status=%s,error=%s,checked_at=%s,updated_at=%s',
-				$table,
+				self::table_name(),
 				$post_id,
 				$hash,
 				$url,
-				sanitize_text_field( $item['text'] ),
+				$text,
 				$item['type'],
-				absint( $check['code'] ),
-				esc_url_raw( $check['final_url'] ),
-				sanitize_key( $check['status'] ),
-				sanitize_text_field( $check['error'] ),
+				$code,
+				$final_url,
+				$status,
+				$error,
 				$resolution,
+				$base,
+				$scan_id,
 				$now,
 				$now,
+				$wpdb->options,
+				Scanner::LOCK_OPTION,
+				$wpdb->esc_like( self::lock_token( $owner ) ) . '|%',
 				$url,
-				sanitize_text_field( $item['text'] ),
+				$text,
 				$item['type'],
-				absint( $check['code'] ),
-				esc_url_raw( $check['final_url'] ),
-				sanitize_key( $check['status'] ),
-				sanitize_text_field( $check['error'] ),
+				$code,
+				$final_url,
+				$status,
+				$error,
 				$now,
 				$now
 			)
 		);
+		if ( false === $written ) {
+			return self::save_error();
+		}
+		if ( 0 === (int) $written && ! self::lock_held( $owner ) ) {
+			// Zero rows also means "row unchanged", which is only a success while the lock is still held.
+			return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'This scan batch no longer owns the scan, so its result was discarded.', 'urlsniff' ) );
+		}
+		return true;
+	}
+
+	/**
+	 * Error for a failed result write.
+	 *
+	 * @return \WP_Error
+	 */
+	private static function save_error() {
+		return new \WP_Error( 'urlsniff_result_save_failed', __( 'A result could not be saved.', 'urlsniff' ) );
+	}
+
+	/**
+	 * Token part of a scan-lock value ("token|acquired|ttl").
+	 *
+	 * @param string $lock Lock value.
+	 * @return string
+	 */
+	public static function lock_token( $lock ) {
+		$token = strstr( (string) $lock, '|', true );
+		return false === $token ? (string) $lock : $token;
+	}
+
+	/**
+	 * Whether the scan lock stored in the database is still held by the given lock value's token.
+	 *
+	 * Reads the options table directly, so a cached value can never confirm a lock that was taken over.
+	 *
+	 * @param string $lock Lock value returned when it was acquired.
+	 * @return bool
+	 */
+	public static function lock_held( $lock ) {
+		global $wpdb;
+		$token = self::lock_token( $lock );
+		if ( '' === $token ) {
+			return false;
+		}
+		$current = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name=%s', $wpdb->options, Scanner::LOCK_OPTION ) );
+		return is_string( $current ) && hash_equals( $token, self::lock_token( $current ) );
 	}
 }

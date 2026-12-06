@@ -64,6 +64,9 @@ function set_transient( $key, $value, $ttl ) {
 // Url_Checker only calls Scanner::is_internal() for the trusted local-origin exception.
 eval( 'namespace UrlSniff; final class Scanner { public static function is_internal( $url ) { return 0 === strpos( $url, "http://localhost/" ); } }' );
 
+// Stand-in for the WordPress Requests cURL transport, which transport_issue() consults.
+eval( 'namespace WpOrg\Requests\Transport; final class Curl { public static function test( $capabilities = array() ) { return true; } }' );
+
 require dirname( __DIR__, 2 ) . '/includes/class-url-checker.php';
 
 use UrlSniff\Url_Checker;
@@ -275,6 +278,25 @@ $wrong_port = $fetch( "http://pinned.invalid:$hport/", array( 'pinned.invalid', 
 check( 'pin is port-specific (wrong port => no pin => fails)', false === $wrong_port['body'] );
 $multi = $fetch( "http://pinned.invalid:$hport/", array( 'pinned.invalid', $hport, array( '2001:db8::1', '127.0.0.1' ) ) );
 check( 'multiple addresses (v6 first, unreachable) fall back within the pinned set', 'host=pinned.invalid:' . $hport === $multi['body'] );
+
+// Background batches must never start the operating-system resolver, which cannot be time-limited.
+add_filter_stub( 'urlsniff_native_dns_min_time', fn( $min ) => 0.0 );
+$r = Url_Checker::resolve_host( 'trunc.test', 2, false );
+check( 'allow_native=false: unusable UDP DNS gives an error, never a native lookup', 'urlsniff_dns_unbounded' === code( $r ) );
+$r = Url_Checker::prepare( 'http://trunc.test/', false, 2, false );
+check( 'prepare() passes allow_native=false down to the resolver', 'urlsniff_dns_unbounded' === code( $r ) );
+add_filter_stub( 'urlsniff_native_dns_min_time', fn( $min ) => $min );
+// libcurl 7.59.0 is the oldest version whose CURLOPT_RESOLVE accepts several (and bracketed IPv6) addresses.
+$ver = new ReflectionProperty( Url_Checker::class, 'curl_version' );
+$ver->setAccessible( true );
+foreach ( array( 0x073A00 => false, 0x073B00 => true, 0x080000 => true, 0x070000 => false ) as $number => $accepted ) {
+	$ver->setValue( null, array( 'version_number' => $number ) );
+	check( sprintf( 'libcurl %06x is %s', $number, $accepted ? 'accepted' : 'refused before any request' ), $accepted ? '' === Url_Checker::transport_issue( 'http://x.test/' ) : Url_Checker::requirement_message( 'curl_version' ) === Url_Checker::transport_issue( 'http://x.test/' ) );
+}
+$ver->setValue( null, array() );
+check( 'a missing libcurl version number is refused', Url_Checker::requirement_message( 'curl_version' ) === Url_Checker::transport_issue( 'http://x.test/' ) );
+$ver->setValue( null, null );
+check( 'the running libcurl is accepted (test host requirement)', '' === Url_Checker::transport_issue( 'http://x.test/' ) );
 
 // install_pin(): every option must be applied and confirmed, otherwise nothing is pinned.
 $handle = function ( $url ) {

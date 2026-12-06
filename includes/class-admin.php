@@ -686,10 +686,16 @@ final class Admin {
 		$attribute = 'image' === $row->link_type ? 'src' : 'href';
 		$changed   = false;
 		// Match references exactly as the scanner resolved them: against this post's permalink.
-		$base = Scanner::reference_base( $post );
-		// Rows saved before 1.2.0 were resolved against the site home URL. For those, a reference only matches when
-		// both resolutions agree, so an ambiguous relative reference is never edited by mistake.
-		$legacy = absint( $row->url_resolution ?? 0 ) < Database::URL_RESOLUTION;
+		$base   = Scanner::reference_base( $post );
+		$stored = (string) ( $row->base_url ?? '' );
+		// A result records the post address its URL was resolved against. If the post has moved since the scan, its
+		// relative references now point elsewhere, so nothing is edited until a new scan has resolved them again.
+		if ( '' !== $stored && esc_url_raw( $base, array( 'http', 'https' ) ) !== $stored ) {
+			return new \WP_Error( 'urlsniff_result_outdated', __( 'The address of this post has changed since the scan, so its relative links may now point somewhere else. Nothing was changed. Start a new scan, then edit the link from the new result.', 'urlsniff' ) );
+		}
+		// Results without a stored address (saved by UrlSniff 1.1.1 or earlier) may only drive edits of references
+		// whose resolution does not depend on the post's address, and only when the old and new resolutions agree.
+		$legacy = '' === $stored;
 		while ( $processor->next_tag() ) {
 			$tag = strtolower( (string) $processor->get_tag() );
 			if ( ( 'image' === $row->link_type && 'img' !== $tag ) || ( 'link' === $row->link_type && 'a' !== $tag ) ) {
@@ -699,7 +705,7 @@ final class Admin {
 			if ( ! is_string( $value ) || ! Scanner::is_checkable_reference( $value ) || Scanner::resolve_url( trim( $value ), $base ) !== $row->url ) {
 				continue;
 			}
-			if ( $legacy && Scanner::absolute_url( trim( $value ) ) !== $row->url ) {
+			if ( $legacy && ( ! Scanner::is_base_independent_reference( $value ) || Scanner::absolute_url( trim( $value ) ) !== $row->url ) ) {
 				continue;
 			}
 			if ( $unlink ) {
@@ -1006,7 +1012,7 @@ else :
 		if ( '' !== $transport ) {
 			$issues[] = $transport;
 		}
-		return $issues;
+		return array_merge( $issues, Url_Checker::environment_issues() );
 	}
 
 	/**

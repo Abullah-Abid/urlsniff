@@ -10,6 +10,7 @@ UrlSniff 1.2.0 helps WordPress site administrators find and review links and ima
 - **PHP DOM extension** (`ext-dom`), which UrlSniff uses to read links and image URLs from content.
 - **PHP cURL extension** with SSL support, which UrlSniff uses to connect only to addresses it has validated.
 - **A direct outbound connection** from the WordPress server to the URLs being checked (no HTTP proxy configured in WordPress through `WP_PROXY_HOST`).
+- **PHP `max_execution_time` of at least 10 seconds** (or unlimited; 30 seconds or more is recommended). If a background scan has no time left to check any URL for three batches in a row, UrlSniff stops it, keeps the saved results and shows an error asking you to raise the limit.
 - WordPress scheduled tasks (WP-Cron) for background scans and automatic scans. WP-Cron must be able to run for a scan to keep progressing.
 
 ### Hosting requirements and what happens when one is missing
@@ -26,13 +27,27 @@ Without DOM, UrlSniff cannot read your content, so it does not start a manual or
 
 > UrlSniff needs the PHP cURL extension (with SSL support for HTTPS links) to check links safely. Until it is available, every check is shown as Blocked and no request is sent. Ask your host to enable PHP cURL.
 
+**libcurl too old.** UrlSniff needs libcurl 7.59.0 or newer, because older versions can silently ignore the address pinning. The notice reads:
+
+> UrlSniff needs libcurl (the library behind PHP cURL) version 7.59.0 or newer. Older versions can silently ignore the address pinning that keeps checks away from private networks, so until cURL is updated every check is shown as Blocked and no request is sent. Ask your host to update cURL.
+
 **HTTP proxy configured.** The notice reads:
 
 > WordPress is configured to send requests through an HTTP proxy (WP_PROXY_HOST). UrlSniff needs a direct outbound connection so each check connects only to the addresses it validated. Checks that would use the proxy are shown as Blocked and are not sent. Ask your host for direct outbound HTTP/HTTPS access.
 
 Why a proxy matters: when WordPress sends a request through a proxy, the proxy (not your server) decides which address to connect to. UrlSniff then cannot guarantee that the connection goes to the public address it validated, which is the protection against requests to private networks (server-side request forgery and DNS rebinding). Rather than send a request it cannot confine, UrlSniff records the check as **Blocked**. Hosts listed in `WP_PROXY_BYPASS_HOSTS` do not use the proxy and are checked normally. To check all URLs, remove the proxy setting or ask your host for direct outbound HTTP/HTTPS access.
 
+**Proxy set only through the server environment.** If the environment variables HTTP_PROXY, HTTPS_PROXY or ALL_PROXY define a proxy but WordPress itself does not (no `WP_PROXY_HOST`), UrlSniff ignores the proxy and connects directly. On a host that only allows outbound traffic through that proxy, checks then end as **Error** (connection failed), not Blocked. The notice reads:
+
+> The server environment defines an HTTP proxy (HTTP_PROXY, HTTPS_PROXY or ALL_PROXY). UrlSniff does not use it and connects directly, so each check connects only to the addresses it validated. If your host allows outbound connections only through that proxy, checks fail with a connection Error. Ask your host for direct outbound HTTP/HTTPS access.
+
+**DNS settings unreadable.** UrlSniff resolves hostnames itself with a time limit. If it cannot read the server's DNS settings, background scans record hostname checks as **Error**, because the operating system's resolver cannot be time-limited and could stall the scan; **Recheck** may still use it. The notice reads:
+
+> UrlSniff could not read this server's DNS settings (/etc/resolv.conf). Background scans only use DNS lookups that UrlSniff can time-limit, so they record hostname checks as Error. Use Recheck to check a URL manually, or ask your host to make /etc/resolv.conf readable.
+
 A **Blocked** result caused by a missing requirement means no request was sent to that URL. It does not mean the URL is broken. Once the requirement is met, run a new scan or recheck the URL.
+
+Editing after a post moves: each result remembers the post address its relative links were resolved against. If the post's permalink has changed since the scan (for example it was moved under another parent or its slug changed), **Edit URL**, **Unlink** and bulk fixes refuse to change anything and ask you to run a new scan, so no other link is edited by mistake.
 
 ## Install and activate UrlSniff
 
@@ -64,7 +79,7 @@ Each scan processes a limited number of items per background request. The **URLs
 
 Relative links and images (for example `image.jpg`, `../guide/`, `?page=2` or `/about/`) are resolved against the address of the post or page that contains them, the same way a browser resolves them.
 
-Each background request also works within a time limit that covers DNS lookups, redirects and requests together. UrlSniff saves its progress and schedules the next batch before that limit is reached, so a slow site or slow DNS server does not stop the scan. A URL that cannot be finished within the limit is retried once in the next batch and, if it still cannot finish, is recorded as **Error** with the message "UrlSniff could not finish checking this URL within its time limit."
+Each background request also works within a time limit that covers DNS lookups, redirects and requests together. The server's PHP `max_execution_time` must be at least 10 seconds (or unlimited), and 30 seconds or more is recommended, because WordPress and cron startup use part of it. With a lower limit, or if three background batches in a row have no time left to check any URL, UrlSniff stops the scan, keeps the results saved so far and tells you to raise the limit; start a new scan afterwards. If two scan workers ever overlap (for example after a worker was stopped and its lock expired), only the worker that still holds the scan lock may save results or progress, so an old worker can never write into a newer scan. UrlSniff saves its progress and schedules the next batch before that limit is reached, so a slow site or slow DNS server does not stop the scan. A URL that cannot be finished within the limit is retried once in the next batch and, if it still cannot finish, is recorded as **Error** with the message "UrlSniff could not finish checking this URL within its time limit."
 
 ## Understand scan results
 

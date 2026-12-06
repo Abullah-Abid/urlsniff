@@ -51,9 +51,22 @@ final class Url_Checker {
 	const MIN_HOP_TIME = 1.0;
 
 	/**
-	 * Minimum time, in seconds, that must remain before the non-interruptible native resolver is used.
+	 * Minimum time, in seconds, that must remain before a manual recheck starts the operating-system resolver. This
+	 * is only a start condition: once started, that lookup takes as long as the operating system lets it.
 	 */
 	const NATIVE_DNS_MIN_TIME = 2.0;
+
+	/**
+	 * Oldest libcurl (7.59.0, as returned by curl_version()['version_number']) whose CURLOPT_RESOLVE accepts the
+	 * several addresses and bracketed IPv6 addresses that UrlSniff pins. Older versions skip such an entry without
+	 * an error and resolve the name themselves.
+	 */
+	const MIN_CURL_VERSION = 0x073B00;
+
+	/**
+	 * Environment variables cURL reads a proxy from.
+	 */
+	const PROXY_ENV = array( 'http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY' );
 
 	/**
 	 * Error code returned when a check runs out of its elapsed-time budget.
@@ -74,6 +87,14 @@ final class Url_Checker {
 	 * @var callable|null
 	 */
 	private static $setopt = null;
+
+	/**
+	 * Version information used instead of curl_version(). Always null in production; the automated tests set it
+	 * through reflection to simulate an older libcurl. It is deliberately not a filter.
+	 *
+	 * @var array|null
+	 */
+	private static $curl_version = null;
 
 	/**
 	 * IPv4 ranges that are never valid public destinations.
@@ -132,10 +153,11 @@ final class Url_Checker {
 	 * @param string $url URL to validate.
 	 * @param bool   $allow_internal Whether the configured site origin may be private.
 	 * @param float  $dns_timeout DNS timeout in seconds.
+	 * @param bool   $allow_native Whether the operating-system resolver may be used when UDP DNS is unusable.
 	 * @return array|\WP_Error Array with url, request_url, host, port, pin (the only addresses the connection may
 	 *                         use) and resolve (whether the pin must be installed with CURLOPT_RESOLVE).
 	 */
-	public static function prepare( $url, $allow_internal = false, $dns_timeout = self::DNS_TIMEOUT ) {
+	public static function prepare( $url, $allow_internal = false, $dns_timeout = self::DNS_TIMEOUT, $allow_native = true ) {
 		$url = trim( (string) $url );
 		if ( '' === $url || strlen( $url ) > self::MAX_URL_LENGTH || preg_match( '/[\x00-\x20\x7f]/', $url ) ) {
 			return new \WP_Error( 'urlsniff_invalid_url', __( 'The URL is invalid.', 'urlsniff' ) );
@@ -182,7 +204,7 @@ final class Url_Checker {
 		if ( ! in_array( $port, array_map( 'intval', $allowed_ports ), true ) ) {
 			return new \WP_Error( 'urlsniff_blocked_port', __( 'The URL port is not allowed.', 'urlsniff' ) );
 		}
-		$addresses = $is_ip ? array( $host ) : self::resolve_host( $host, $dns_timeout );
+		$addresses = $is_ip ? array( $host ) : self::resolve_host( $host, $dns_timeout, $allow_native );
 		if ( is_wp_error( $addresses ) ) {
 			return $addresses;
 		}
@@ -365,10 +387,12 @@ final class Url_Checker {
 	 * The returned list is what the HTTP request is pinned to, so validation and connection always agree.
 	 *
 	 * @param string $host Normalised ASCII hostname.
-	 * @param float  $timeout Total time, in seconds, the lookup may take (including any fallback resolver).
+	 * @param float  $timeout Time, in seconds, the UDP lookups may take. The operating-system fallback resolver, when
+	 *                        allowed, is only started within this time; it cannot be stopped once started.
+	 * @param bool   $allow_native Whether the operating-system resolver may be used when UDP DNS is unusable.
 	 * @return string[]|\WP_Error
 	 */
-	public static function resolve_host( $host, $timeout = self::DNS_TIMEOUT ) {
+	public static function resolve_host( $host, $timeout = self::DNS_TIMEOUT, $allow_native = true ) {
 		$timeout = min( 10.0, max( 0.1, (float) $timeout ) );
 		$key     = self::DNS_CACHE_PREFIX . md5( $host );
 		$cached  = get_transient( $key );
@@ -386,7 +410,7 @@ final class Url_Checker {
 		 */
 		$result = apply_filters( 'urlsniff_dns_resolver', null, $host, $timeout );
 		if ( null === $result ) {
-			$result = self::query_dns( $host, $timeout );
+			$result = self::query_dns( $host, $timeout, $allow_native );
 		}
 		if ( is_wp_error( $result ) ) {
 			return $result;
@@ -418,14 +442,17 @@ final class Url_Checker {
 	/**
 	 * Built-in resolver: UDP queries with a real timeout, falling back to the PHP resolver only when UDP is unusable.
 	 *
-	 * Every step shares one deadline. The native fallback cannot be interrupted (its timing belongs to the operating
-	 * system), so it is started only while at least NATIVE_DNS_MIN_TIME seconds of the budget remain.
+	 * The UDP queries share one deadline. The native fallback (dns_get_record()/gethostbynamel()) cannot be
+	 * time-limited: once started it takes as long as the operating system lets it. It is therefore never used when
+	 * $allow_native is false (background batches), and otherwise only started while NATIVE_DNS_MIN_TIME seconds of
+	 * the budget remain. That start condition does not limit how long the lookup itself takes.
 	 *
 	 * @param string $host ASCII hostname.
-	 * @param float  $timeout Total time budget in seconds.
+	 * @param float  $timeout Time budget, in seconds, for the UDP queries.
+	 * @param bool   $allow_native Whether the operating-system resolver may be used when UDP DNS is unusable.
 	 * @return string[]|\WP_Error
 	 */
-	private static function query_dns( $host, $timeout ) {
+	private static function query_dns( $host, $timeout, $allow_native = true ) {
 		$deadline = microtime( true ) + $timeout;
 		$servers  = array_slice( self::nameservers(), 0, 2 );
 		$result   = null;
@@ -442,6 +469,9 @@ final class Url_Checker {
 		}
 		if ( null !== $result ) {
 			return $result;
+		}
+		if ( ! $allow_native ) {
+			return new \WP_Error( 'urlsniff_dns_unbounded', __( 'The DNS servers could not be queried with a time limit (no usable answer over UDP), and background scans do not use the operating system resolver because its lookups cannot be time-limited. Use Recheck to check this URL manually.', 'urlsniff' ) );
 		}
 		/**
 		 * Filters the minimum remaining budget (seconds) required before the native resolver fallback is used.
@@ -731,13 +761,15 @@ final class Url_Checker {
 	 * stops without sending anything further and returns a result flagged `deferred`.
 	 *
 	 * @param string $url URL to request.
-	 * @param array  $settings Request settings (timeout, optional deadline).
+	 * @param array  $settings Request settings: timeout, optional deadline, and native_dns (false forbids the
+	 *                         operating-system resolver, which cannot be time-limited; background batches pass false).
 	 * @param bool   $allow_internal Whether the configured site origin may be private.
 	 * @return array
 	 */
 	public static function check( $url, $settings = array(), $allow_internal = false ) {
-		$timeout  = isset( $settings['timeout'] ) ? min( 15, max( 3, absint( $settings['timeout'] ) ) ) : 8;
-		$deadline = microtime( true ) + self::check_time_budget();
+		$allow_native = ! isset( $settings['native_dns'] ) || false !== $settings['native_dns'];
+		$timeout      = isset( $settings['timeout'] ) ? min( 15, max( 3, absint( $settings['timeout'] ) ) ) : 8;
+		$deadline     = microtime( true ) + self::check_time_budget();
 		if ( isset( $settings['deadline'] ) && is_numeric( $settings['deadline'] ) ) {
 			$deadline = min( $deadline, (float) $settings['deadline'] );
 		}
@@ -749,7 +781,7 @@ final class Url_Checker {
 			}
 			$local_request = $allow_internal && Scanner::is_internal( $current ) && self::is_local_install_host( trim( (string) wp_parse_url( $current, PHP_URL_HOST ), '[]' ) );
 			$dns_budget    = min( (float) self::DNS_TIMEOUT, $remaining );
-			$prepared      = self::prepare( $current, $local_request, $dns_budget );
+			$prepared      = self::prepare( $current, $local_request, $dns_budget, $allow_native );
 			if ( is_wp_error( $prepared ) ) {
 				// A lookup cut short by the shared budget is a budget problem, not evidence about the host.
 				if ( 'urlsniff_dns_timeout' === $prepared->get_error_code() && $dns_budget < self::DNS_TIMEOUT ) {
@@ -1179,8 +1211,12 @@ final class Url_Checker {
 	 * @return string
 	 */
 	public static function transport_issue( $url = '' ) {
-		if ( ! function_exists( 'curl_init' ) || ! function_exists( 'curl_exec' ) || ! defined( 'CURLOPT_RESOLVE' ) || ! class_exists( '\WpOrg\Requests\Transport\Curl' ) ) {
+		if ( ! function_exists( 'curl_init' ) || ! function_exists( 'curl_exec' ) || ! function_exists( 'curl_version' ) || ! defined( 'CURLOPT_RESOLVE' ) || ! class_exists( '\WpOrg\Requests\Transport\Curl' ) ) {
 			return self::requirement_message( 'curl' );
+		}
+		$version = self::$curl_version ?? curl_version();
+		if ( ! is_array( $version ) || ! isset( $version['version_number'] ) || (int) $version['version_number'] < self::MIN_CURL_VERSION ) {
+			return self::requirement_message( 'curl_version' );
 		}
 		$https = '' === $url || 0 === stripos( (string) $url, 'https://' );
 		if ( ! \WpOrg\Requests\Transport\Curl::test( $https ? array( 'ssl' => true ) : array() ) ) {
@@ -1196,12 +1232,49 @@ final class Url_Checker {
 	}
 
 	/**
+	 * Server conditions that do not block checks but change how some of them end, as buyer-facing messages.
+	 *
+	 * @return string[]
+	 */
+	public static function environment_issues() {
+		$issues = array();
+		foreach ( self::PROXY_ENV as $name ) {
+			$value = getenv( $name );
+			if ( is_string( $value ) && '' !== trim( $value ) ) {
+				$issues[] = self::requirement_message( 'env_proxy' );
+				break;
+			}
+		}
+		if ( ! self::nameservers() && ! has_filter( 'urlsniff_dns_resolver' ) ) {
+			$issues[] = self::requirement_message( 'dns' );
+		}
+		$limit = (int) ini_get( 'max_execution_time' );
+		if ( $limit > 0 && $limit < Scanner::MIN_WORKER_TIME ) {
+			$issues[] = self::requirement_message( 'exec_time' );
+		}
+		return $issues;
+	}
+
+	/**
 	 * Buyer-facing text for an unmet hosting requirement. The user guide and readme use the same wording.
 	 *
-	 * @param string $requirement Requirement key: curl or proxy.
+	 * @param string $requirement Requirement key: curl, curl_version, proxy, env_proxy, dns or exec_time.
 	 * @return string
 	 */
 	public static function requirement_message( $requirement ) {
+		if ( 'curl_version' === $requirement ) {
+			return __( 'UrlSniff needs libcurl (the library behind PHP cURL) version 7.59.0 or newer. Older versions can silently ignore the address pinning that keeps checks away from private networks, so until cURL is updated every check is shown as Blocked and no request is sent. Ask your host to update cURL.', 'urlsniff' );
+		}
+		if ( 'env_proxy' === $requirement ) {
+			return __( 'The server environment defines an HTTP proxy (HTTP_PROXY, HTTPS_PROXY or ALL_PROXY). UrlSniff does not use it and connects directly, so each check connects only to the addresses it validated. If your host allows outbound connections only through that proxy, checks fail with a connection Error. Ask your host for direct outbound HTTP/HTTPS access.', 'urlsniff' );
+		}
+		if ( 'exec_time' === $requirement ) {
+			/* translators: 1: PHP max_execution_time in seconds, 2: minimum seconds UrlSniff needs. */
+			return sprintf( __( 'PHP\'s max_execution_time is %1$d seconds. Background scans need at least %2$d seconds (30 or more is recommended) because WordPress and cron startup use part of it; with less, a scan is stopped with an error and the results saved so far are kept. Ask your host to raise it.', 'urlsniff' ), (int) ini_get( 'max_execution_time' ), Scanner::MIN_WORKER_TIME );
+		}
+		if ( 'dns' === $requirement ) {
+			return __( 'UrlSniff could not read this server\'s DNS settings (/etc/resolv.conf). Background scans only use DNS lookups that UrlSniff can time-limit, so they record hostname checks as Error. Use Recheck to check a URL manually, or ask your host to make /etc/resolv.conf readable.', 'urlsniff' );
+		}
 		if ( 'proxy' === $requirement ) {
 			return __( 'WordPress is configured to send requests through an HTTP proxy (WP_PROXY_HOST). UrlSniff needs a direct outbound connection so each check connects only to the addresses it validated. Checks that would use the proxy are shown as Blocked and are not sent. Ask your host for direct outbound HTTP/HTTPS access.', 'urlsniff' );
 		}
