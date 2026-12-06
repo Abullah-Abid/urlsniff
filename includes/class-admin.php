@@ -152,6 +152,8 @@ final class Admin {
 				$status = 404;
 			} elseif ( 'urlsniff_edit_forbidden' === $code ) {
 				$status = 403;
+			} elseif ( 'urlsniff_result_outdated' === $code ) {
+				$status = 409;
 			} elseif ( in_array( $code, array( 'urlsniff_result_cleanup_failed', 'urlsniff_result_delete_failed', 'urlsniff_recheck_save_failed' ), true ) ) {
 				$status = 500;
 			}
@@ -174,7 +176,7 @@ final class Admin {
 		$this->authorize();
 		$state = Scanner::instance()->start();
 		if ( is_wp_error( $state ) ) {
-			$status = in_array( $state->get_error_code(), array( 'urlsniff_scan_busy', 'urlsniff_scan_active' ), true ) ? 409 : 500;
+			$status = in_array( $state->get_error_code(), array( 'urlsniff_scan_busy', 'urlsniff_scan_active' ), true ) ? 409 : ( 'urlsniff_dom_missing' === $state->get_error_code() ? 503 : 500 );
 			wp_send_json_error(
 				array(
 					'message' => $state->get_error_message(),
@@ -683,13 +685,21 @@ final class Admin {
 		$processor = new \WP_HTML_Tag_Processor( $post->post_content );
 		$attribute = 'image' === $row->link_type ? 'src' : 'href';
 		$changed   = false;
+		// Match references exactly as the scanner resolved them: against this post's permalink.
+		$base = Scanner::reference_base( $post );
+		// Rows saved before 1.2.0 were resolved against the site home URL. For those, a reference only matches when
+		// both resolutions agree, so an ambiguous relative reference is never edited by mistake.
+		$legacy = absint( $row->url_resolution ?? 0 ) < Database::URL_RESOLUTION;
 		while ( $processor->next_tag() ) {
 			$tag = strtolower( (string) $processor->get_tag() );
 			if ( ( 'image' === $row->link_type && 'img' !== $tag ) || ( 'link' === $row->link_type && 'a' !== $tag ) ) {
 				continue;
 			}
 			$value = $processor->get_attribute( $attribute );
-			if ( ! is_string( $value ) || Scanner::absolute_url( $value ) !== $row->url ) {
+			if ( ! is_string( $value ) || ! Scanner::is_checkable_reference( $value ) || Scanner::resolve_url( trim( $value ), $base ) !== $row->url ) {
+				continue;
+			}
+			if ( $legacy && Scanner::absolute_url( trim( $value ) ) !== $row->url ) {
 				continue;
 			}
 			if ( $unlink ) {
@@ -700,6 +710,9 @@ final class Admin {
 			$changed = true;
 		}
 		if ( ! $changed ) {
+			if ( $legacy ) {
+				return new \WP_Error( 'urlsniff_result_outdated', __( 'This result was saved by an earlier UrlSniff version, which resolved relative links against the site address instead of the post address. Start a new scan, then edit the link from the new result.', 'urlsniff' ) );
+			}
 			return new \WP_Error( 'urlsniff_link_missing', __( 'The matching link could not be found in the current content.', 'urlsniff' ) );
 		}
 		$result = wp_update_post(
@@ -856,6 +869,7 @@ final class Admin {
 		}
 		?>
 		<div class="wrap urlsniff-wrap">
+			<?php $this->render_dependency_notices( $schedule_error ); ?>
 			<?php
 			if ( $schedule_error ) :
 				?>
@@ -976,6 +990,42 @@ else :
 		</div>
 		<?php
 	}
+	/**
+	 * Hosting requirements that are not met on this server, as buyer-facing messages.
+	 *
+	 * The same functions produce the scan errors, so the dashboard, the scan errors and the user guide agree.
+	 *
+	 * @return string[]
+	 */
+	public static function dependency_issues() {
+		$issues = array();
+		if ( ! Scanner::dom_available() ) {
+			$issues[] = Scanner::dom_message() . ' ' . __( 'Until then, scans cannot start; your existing results are kept.', 'urlsniff' );
+		}
+		$transport = Url_Checker::transport_issue();
+		if ( '' !== $transport ) {
+			$issues[] = $transport;
+		}
+		return $issues;
+	}
+
+	/**
+	 * Print a notice for each unmet hosting requirement.
+	 *
+	 * @param string $schedule_error Scheduling error already shown on the page, if any.
+	 * @return void
+	 */
+	private function render_dependency_notices( $schedule_error = '' ) {
+		foreach ( self::dependency_issues() as $issue ) {
+			if ( '' !== $schedule_error && false !== strpos( $issue, Scanner::dom_message() ) && false !== strpos( $schedule_error, Scanner::dom_message() ) ) {
+				continue;
+			}
+			?>
+			<div class="notice notice-warning urlsniff-dependency-notice"><p><strong><?php esc_html_e( 'Hosting requirement:', 'urlsniff' ); ?></strong> <?php echo esc_html( $issue ); ?></p></div>
+			<?php
+		}
+	}
+
 	/**
 	 * Print the shared page header with the plugin icon.
 	 *
@@ -1207,9 +1257,11 @@ endforeach; if ( empty( $history['rows'] ) ) :
 				)
 			);
 			$this->render_nav( 'urlsniff-settings' );
+			$schedule_error = sanitize_text_field( get_option( 'urlsniff_schedule_error', '' ) );
+			$this->render_dependency_notices( $schedule_error );
 			?>
 			<?php
-			$schedule_error = sanitize_text_field( get_option( 'urlsniff_schedule_error', '' ) ); if ( $schedule_error ) :
+			if ( $schedule_error ) :
 				?>
 				<div class="notice notice-error"><p><?php echo esc_html( $schedule_error ); ?></p></div><?php endif; ?>
 			<form class="urlsniff-settings" method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
@@ -1365,6 +1417,19 @@ endforeach; if ( empty( $history['rows'] ) ) :
 		header( 'Content-Type: text/csv; charset=utf-8' );
 		header( 'Content-Disposition: attachment; filename=urlsniff-results-' . gmdate( 'Y-m-d' ) . '.csv' );
 		$output = fopen( 'php://output', 'w' );
+		$this->write_csv( $output );
+		fclose( $output ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the php://output stream opened above; WP_Filesystem does not apply to HTTP output.
+		exit;
+	}
+
+	/**
+	 * Write the current result set as CSV to a stream, in bounded batches.
+	 *
+	 * @param resource $output Writable stream.
+	 * @return void
+	 */
+	private function write_csv( $output ) {
+		global $wpdb;
 		fputcsv( $output, array( 'URL', 'Final URL', 'Content', 'Post ID', 'Type', 'HTTP status', 'Result', 'Error', 'Checked at (UTC)' ), ',', '"', '' );
 		$last_id = 0;
 		do {
@@ -1377,14 +1442,12 @@ endforeach; if ( empty( $history['rows'] ) ) :
 				),
 				ARRAY_A
 			);
-			foreach ( $rows as $row ) {
+			foreach ( (array) $rows as $row ) {
 				$last_id = absint( $row['id'] );
 				fputcsv( $output, array_map( array( $this, 'csv_safe' ), array( $row['url'], $row['final_url'], $row['post_title'], $row['post_id'], $row['link_type'], $row['status_code'], $row['status'], $row['error'], $row['checked_at'] ) ), ',', '"', '' );
 			}
-			$row_count = count( $rows );
+			$row_count = count( (array) $rows );
 		} while ( 500 === $row_count );
-		fclose( $output ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the php://output stream opened above; WP_Filesystem does not apply to HTTP output.
-		exit;
 	}
 	/**
 	 * Prevent spreadsheet formula execution in exported cells.

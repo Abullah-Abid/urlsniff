@@ -7,10 +7,15 @@
  * 1. The hostname is syntax-checked (length, labels, numeric-IP tricks).
  * 2. The hostname is resolved ONCE by UrlSniff with a hard timeout (see Url_Checker::resolve_host()).
  * 3. Every resolved address (IPv4 and IPv6) must be a public address; one private address rejects the host.
- * 4. The HTTP request is pinned to exactly those validated addresses with CURLOPT_RESOLVE, so the HTTP
- *    transport never performs its own, possibly different, DNS lookup (no time-of-check/time-of-use gap).
+ * 4. The HTTP request is forced onto the cURL transport and pinned to exactly those validated addresses with
+ *    CURLOPT_RESOLVE, with proxies disabled. The pin is installed on the final hook before curl_exec() and every
+ *    option is confirmed; if any option cannot be installed the handle is neutralised so curl_exec() fails before
+ *    any DNS lookup or connection (fail closed). A request that reaches any other transport is refused before its
+ *    socket opens.
  * 5. If pinning cannot be guaranteed (no cURL, HTTP proxy in use) the request is NOT sent (fail closed).
- * 6. Redirects are never followed automatically; each hop repeats steps 1-5.
+ * 6. After the response, the connected peer must be one of the validated addresses (secondary safeguard).
+ * 7. Redirects are never followed automatically; every hop, including the first, runs steps 1-6 through the same
+ *    code path, and the whole check (DNS, fallback DNS and every hop) shares one elapsed-time budget.
  *
  * @package UrlSniff
  */
@@ -36,11 +41,39 @@ final class Url_Checker {
 	const DNS_CACHE_PREFIX    = 'urlsniff_dns_';
 
 	/**
+	 * Default elapsed-time budget, in seconds, for one complete check (all DNS lookups and redirect hops).
+	 */
+	const CHECK_TIME_BUDGET = 20;
+
+	/**
+	 * Minimum time, in seconds, that must remain before another DNS lookup or HTTP hop is started.
+	 */
+	const MIN_HOP_TIME = 1.0;
+
+	/**
+	 * Minimum time, in seconds, that must remain before the non-interruptible native resolver is used.
+	 */
+	const NATIVE_DNS_MIN_TIME = 2.0;
+
+	/**
+	 * Error code returned when a check runs out of its elapsed-time budget.
+	 */
+	const TIME_BUDGET_ERROR = 'urlsniff_time_budget';
+
+	/**
 	 * Set when a transport ignored the DNS pin; later pinned requests are refused for this process.
 	 *
 	 * @var bool
 	 */
 	private static $pinning_failed = false;
+
+	/**
+	 * Option setter used to configure cURL handles. Always curl_setopt() in production; the automated tests replace
+	 * it through reflection to simulate an option that cannot be installed.
+	 *
+	 * @var callable|null
+	 */
+	private static $setopt = null;
 
 	/**
 	 * IPv4 ranges that are never valid public destinations.
@@ -98,8 +131,9 @@ final class Url_Checker {
 	 *
 	 * @param string $url URL to validate.
 	 * @param bool   $allow_internal Whether the configured site origin may be private.
-	 * @param int    $dns_timeout DNS timeout in seconds.
-	 * @return array|\WP_Error Array with url, request_url, host, port and pin (validated IPs to connect to).
+	 * @param float  $dns_timeout DNS timeout in seconds.
+	 * @return array|\WP_Error Array with url, request_url, host, port, pin (the only addresses the connection may
+	 *                         use) and resolve (whether the pin must be installed with CURLOPT_RESOLVE).
 	 */
 	public static function prepare( $url, $allow_internal = false, $dns_timeout = self::DNS_TIMEOUT ) {
 		$url = trim( (string) $url );
@@ -129,7 +163,8 @@ final class Url_Checker {
 				'request_url' => $request_url,
 				'host'        => $host,
 				'port'        => $port,
-				'pin'         => $is_ip ? array() : array( '127.0.0.1', '::1' ),
+				'pin'         => $is_ip ? array( $host ) : array( '127.0.0.1', '::1' ),
+				'resolve'     => ! $is_ip,
 				'local'       => true,
 			);
 		}
@@ -161,7 +196,8 @@ final class Url_Checker {
 			'request_url' => $request_url,
 			'host'        => $host,
 			'port'        => $port,
-			'pin'         => $is_ip ? array() : $addresses,
+			'pin'         => $is_ip ? array( $host ) : $addresses,
+			'resolve'     => ! $is_ip,
 			'local'       => false,
 		);
 	}
@@ -329,11 +365,11 @@ final class Url_Checker {
 	 * The returned list is what the HTTP request is pinned to, so validation and connection always agree.
 	 *
 	 * @param string $host Normalised ASCII hostname.
-	 * @param int    $timeout Timeout in seconds.
+	 * @param float  $timeout Total time, in seconds, the lookup may take (including any fallback resolver).
 	 * @return string[]|\WP_Error
 	 */
 	public static function resolve_host( $host, $timeout = self::DNS_TIMEOUT ) {
-		$timeout = min( 10, max( 1, (int) $timeout ) );
+		$timeout = min( 10.0, max( 0.1, (float) $timeout ) );
 		$key     = self::DNS_CACHE_PREFIX . md5( $host );
 		$cached  = get_transient( $key );
 		if ( is_array( $cached ) && ! empty( $cached['ips'] ) && is_array( $cached['ips'] ) ) {
@@ -346,7 +382,7 @@ final class Url_Checker {
 		 *
 		 * @param array|\WP_Error|null $result Pre-resolved result.
 		 * @param string               $host Hostname.
-		 * @param int                  $timeout Timeout in seconds.
+		 * @param float                $timeout Time, in seconds, the lookup may take.
 		 */
 		$result = apply_filters( 'urlsniff_dns_resolver', null, $host, $timeout );
 		if ( null === $result ) {
@@ -382,22 +418,40 @@ final class Url_Checker {
 	/**
 	 * Built-in resolver: UDP queries with a real timeout, falling back to the PHP resolver only when UDP is unusable.
 	 *
+	 * Every step shares one deadline. The native fallback cannot be interrupted (its timing belongs to the operating
+	 * system), so it is started only while at least NATIVE_DNS_MIN_TIME seconds of the budget remain.
+	 *
 	 * @param string $host ASCII hostname.
-	 * @param int    $timeout Timeout in seconds.
+	 * @param float  $timeout Total time budget in seconds.
 	 * @return string[]|\WP_Error
 	 */
 	private static function query_dns( $host, $timeout ) {
-		$servers = self::nameservers();
-		$budget  = $servers ? $timeout / min( 2, count( $servers ) ) : $timeout;
-		$result  = null;
-		foreach ( array_slice( $servers, 0, 2 ) as $server ) {
-			$result = self::query_udp( $host, $server, $budget );
+		$deadline = microtime( true ) + $timeout;
+		$servers  = array_slice( self::nameservers(), 0, 2 );
+		$result   = null;
+		foreach ( $servers as $index => $server ) {
+			$remaining = $deadline - microtime( true );
+			if ( $remaining <= 0 ) {
+				break;
+			}
+			// Share what is left between the servers that have not been tried yet.
+			$result = self::query_udp( $host, $server, $remaining / ( count( $servers ) - $index ) );
 			if ( is_array( $result ) || ( is_wp_error( $result ) && 'urlsniff_dns_nxdomain' === $result->get_error_code() ) ) {
 				break;
 			}
 		}
 		if ( null !== $result ) {
 			return $result;
+		}
+		/**
+		 * Filters the minimum remaining budget (seconds) required before the native resolver fallback is used.
+		 *
+		 * @param float  $minimum Minimum remaining time.
+		 * @param string $host Hostname.
+		 */
+		$minimum = max( 0.0, (float) apply_filters( 'urlsniff_native_dns_min_time', self::NATIVE_DNS_MIN_TIME, $host ) );
+		if ( $deadline - microtime( true ) < $minimum ) {
+			return new \WP_Error( 'urlsniff_dns_timeout', __( 'The DNS lookup timed out.', 'urlsniff' ) );
 		}
 		return self::query_native( $host );
 	}
@@ -655,24 +709,64 @@ final class Url_Checker {
 	}
 
 	/**
+	 * Default elapsed-time budget for one check, in seconds.
+	 *
+	 * @return float
+	 */
+	public static function check_time_budget() {
+		/**
+		 * Filters the elapsed-time budget (seconds) shared by every DNS lookup and redirect hop of one check.
+		 *
+		 * @param float $budget Budget in seconds.
+		 */
+		return min( 60.0, max( self::MIN_HOP_TIME, (float) apply_filters( 'urlsniff_check_time_budget', (float) self::CHECK_TIME_BUDGET ) ) );
+	}
+
+	/**
 	 * Check a URL while validating every redirect destination.
 	 *
+	 * Every hop (the first request and each redirect) goes through the same prepare() + send() path, and all hops
+	 * share one deadline: `$settings['deadline']` (a microtime(true) timestamp) when the caller has one, otherwise
+	 * now + check_time_budget(). When the remaining time is too short for another DNS lookup or request the check
+	 * stops without sending anything further and returns a result flagged `deferred`.
+	 *
 	 * @param string $url URL to request.
-	 * @param array  $settings Request settings.
+	 * @param array  $settings Request settings (timeout, optional deadline).
 	 * @param bool   $allow_internal Whether the configured site origin may be private.
 	 * @return array
 	 */
 	public static function check( $url, $settings = array(), $allow_internal = false ) {
-		$timeout = isset( $settings['timeout'] ) ? min( 15, max( 3, absint( $settings['timeout'] ) ) ) : 8;
+		$timeout  = isset( $settings['timeout'] ) ? min( 15, max( 3, absint( $settings['timeout'] ) ) ) : 8;
+		$deadline = microtime( true ) + self::check_time_budget();
+		if ( isset( $settings['deadline'] ) && is_numeric( $settings['deadline'] ) ) {
+			$deadline = min( $deadline, (float) $settings['deadline'] );
+		}
 		$current = $url;
 		for ( $hop = 0; $hop <= self::MAX_REDIRECTS; $hop++ ) {
+			$remaining = $deadline - microtime( true );
+			if ( $remaining < self::MIN_HOP_TIME ) {
+				return self::failure( $current, self::budget_error() );
+			}
 			$local_request = $allow_internal && Scanner::is_internal( $current ) && self::is_local_install_host( trim( (string) wp_parse_url( $current, PHP_URL_HOST ), '[]' ) );
-			$prepared      = self::prepare( $current, $local_request, min( $timeout, self::DNS_TIMEOUT ) );
+			$dns_budget    = min( (float) self::DNS_TIMEOUT, $remaining );
+			$prepared      = self::prepare( $current, $local_request, $dns_budget );
 			if ( is_wp_error( $prepared ) ) {
+				// A lookup cut short by the shared budget is a budget problem, not evidence about the host.
+				if ( 'urlsniff_dns_timeout' === $prepared->get_error_code() && $dns_budget < self::DNS_TIMEOUT ) {
+					return self::failure( $current, self::budget_error() );
+				}
 				return self::failure( $current, $prepared );
 			}
-			$response = self::send( $prepared, $timeout );
+			$remaining = $deadline - microtime( true );
+			if ( $remaining < self::MIN_HOP_TIME ) {
+				return self::failure( $current, self::budget_error() );
+			}
+			$request_timeout = min( (float) $timeout, $remaining );
+			$response        = self::send( $prepared, $request_timeout );
 			if ( is_wp_error( $response ) ) {
+				if ( $request_timeout < $timeout && $deadline - microtime( true ) < self::MIN_HOP_TIME && ! in_array( $response->get_error_code(), array( 'urlsniff_pinning_unavailable', 'urlsniff_unexpected_peer' ), true ) ) {
+					return self::failure( $current, self::budget_error() );
+				}
 				return self::failure( $current, $response );
 			}
 			$code = (int) wp_remote_retrieve_response_code( $response );
@@ -723,25 +817,55 @@ final class Url_Checker {
 		} else {
 			$status = 'error';
 		}
-		return array(
+		$result = array(
 			'code'      => 0,
 			'final_url' => $url,
 			'status'    => $status,
 			'error'     => $error->get_error_message(),
 		);
+		if ( self::TIME_BUDGET_ERROR === $code ) {
+			$result['deferred'] = true;
+		}
+		return $result;
 	}
 
 	/**
-	 * Send one GET request, pinned to the addresses that were validated.
+	 * Error used when a check runs out of time before its next DNS lookup or request.
+	 *
+	 * @return \WP_Error
+	 */
+	private static function budget_error() {
+		return new \WP_Error( self::TIME_BUDGET_ERROR, __( 'The check did not finish within UrlSniff\'s time limit, so it was stopped before sending another request.', 'urlsniff' ) );
+	}
+
+	/**
+	 * Send one GET request through the guarded, DNS-pinned path.
+	 *
+	 * Every request UrlSniff makes (the first hop and each redirect) uses this method. The request may reach the
+	 * network only when all of these hold, in this order:
+	 *
+	 * 1. pinning_supported(): cURL with CURLOPT_RESOLVE is available and no HTTP proxy applies.
+	 * 2. requests.before_request: the transport is forced to cURL; a proxy added by other code aborts the request.
+	 * 3. curl.before_send, the last hook before curl_exec(): the handle is confirmed to be this request's handle and
+	 *    to target the validated host and port, then the pin and connection limits are installed and every option
+	 *    is confirmed. Any failure neutralises the handle, so curl_exec() fails before any DNS lookup or connection.
+	 * 4. Any other transport is refused before its socket opens.
+	 *
+	 * After the response, the connected peer must be one of the validated addresses (secondary safeguard).
 	 *
 	 * @param array $prepared Result of prepare().
-	 * @param int   $timeout Request timeout in seconds.
+	 * @param float $timeout Request timeout in seconds.
 	 * @return array|\WP_Error
 	 */
 	private static function send( $prepared, $timeout ) {
-		$args = array(
+		$supported = self::pinning_supported( $prepared['request_url'] );
+		if ( is_wp_error( $supported ) ) {
+			return $supported;
+		}
+		$token = wp_generate_uuid4();
+		$args  = array(
 			'method'              => 'GET',
-			'timeout'             => $timeout,
+			'timeout'             => max( 0.5, (float) $timeout ),
 			'redirection'         => 0,
 			'limit_response_size' => 1024,
 			'headers'             => array(
@@ -750,111 +874,338 @@ final class Url_Checker {
 			),
 			// UrlSniff validates and pins the destination itself; core's check would add an untimed second DNS lookup.
 			'reject_unsafe_urls'  => false,
+			// Identifies this request to the guards below. It is a request argument, never a header, so it is not sent.
+			'urlsniff_guard'      => $token,
 		);
-		if ( empty( $prepared['pin'] ) ) {
-			return wp_remote_request( $prepared['request_url'], $args );
-		}
-		$supported = self::pinning_supported( $prepared['request_url'] );
-		if ( is_wp_error( $supported ) ) {
-			return $supported;
-		}
-		$state            = new \stdClass();
-		$state->ch        = null;
-		$state->real_send = false;
-		$apply            = static function ( $handle ) use ( $prepared, $state ) {
-			$state->ch = $handle;
-			self::pin_handle( $handle, $prepared['host'], $prepared['port'], $prepared['pin'] );
+
+		$guard            = new \stdClass();
+		$guard->in_flight = true;
+		$guard->handle    = null;
+		$guard->pinned    = false;
+		$guard->error     = null;
+		$guard->real_send = false;
+
+		$fail = static function ( $message ) use ( $guard ) {
+			if ( null === $guard->error ) {
+				$guard->error = new \WP_Error( 'urlsniff_pinning_unavailable', $message );
+			}
 		};
+
+		// Step 2: force the cURL transport and refuse proxies for this request.
+		$before_request = static function ( &$url, &$headers, &$data, &$type, &$options ) use ( $guard, $prepared, $fail ) {
+			unset( $headers, $data, $type );
+			if ( ! $guard->in_flight || ! is_array( $options ) || ! is_string( $url ) || ! self::url_targets( $url, $prepared['host'], $prepared['port'] ) ) {
+				return;
+			}
+			$options['transport'] = \WpOrg\Requests\Transport\Curl::class;
+			if ( ! empty( $options['proxy'] ) ) {
+				$fail( self::requirement_message( 'proxy' ) );
+			}
+		};
+
+		// Identify the cURL handle WordPress creates for this request (matched by the guard token).
+		$identify = static function ( $handle, $request = null ) use ( $guard, $token ) {
+			if ( $guard->in_flight && is_array( $request ) && isset( $request['urlsniff_guard'] ) && is_string( $request['urlsniff_guard'] ) && hash_equals( $token, $request['urlsniff_guard'] ) ) {
+				$guard->handle = $handle;
+			}
+		};
+
+		// Step 3: on the last hook before curl_exec(), install and confirm the pin or neutralise the handle.
+		$before_send = static function ( $handle ) use ( $guard, $prepared, $fail ) {
+			if ( ! $guard->in_flight ) {
+				return;
+			}
+			if ( null === $guard->handle ) {
+				// A cURL request is about to run while this one is in flight, but this request's handle was never
+				// identified. Refuse rather than risk sending it unpinned.
+				$fail( __( 'UrlSniff could not confirm which HTTP request it was sending, so the request was not sent.', 'urlsniff' ) );
+				self::neutralise( $handle );
+				return;
+			}
+			if ( $handle !== $guard->handle ) {
+				return;
+			}
+			if ( null === $guard->error ) {
+				$installed = self::install_pin( $handle, $prepared['host'], $prepared['port'], $prepared['pin'], ! empty( $prepared['resolve'] ) );
+				if ( is_wp_error( $installed ) ) {
+					$fail( $installed->get_error_message() );
+				} else {
+					$guard->pinned = true;
+				}
+			}
+			if ( null !== $guard->error ) {
+				$guard->pinned = false;
+				self::neutralise( $handle );
+			}
+		};
+
+		// Step 4: any non-cURL transport would connect without the pin; make its socket address unusable.
+		$block_socket = static function ( &$remote_socket ) use ( $guard, $fail ) {
+			if ( ! $guard->in_flight ) {
+				return;
+			}
+			$fail( self::requirement_message( 'curl' ) );
+			$remote_socket = 'urlsniff-blocked://0';
+		};
+
 		// Runs last: if nobody short-circuited the request, a real transport will send it.
-		$observe   = static function ( $preempt ) use ( $state ) {
-			$state->real_send = false === $preempt;
+		$observe = static function ( $preempt ) use ( $guard ) {
+			$guard->real_send = false === $preempt;
 			return $preempt;
 		};
-		$only_curl = static function () {
-			return array( 'curl' );
-		};
-		add_action( 'http_api_curl', $apply, PHP_INT_MAX, 1 );
+
+		add_action( 'requests-requests.before_request', $before_request, PHP_INT_MAX, 5 );
+		add_action( 'http_api_curl', $identify, PHP_INT_MAX, 2 );
+		add_action( 'requests-curl.before_send', $before_send, PHP_INT_MAX, 1 );
+		add_action( 'requests-fsockopen.remote_socket', $block_socket, PHP_INT_MAX, 1 );
 		add_filter( 'pre_http_request', $observe, PHP_INT_MAX );
-		add_filter( 'http_api_transports', $only_curl, PHP_INT_MAX );
 		try {
 			$response = wp_remote_request( $prepared['request_url'], $args );
 		} finally {
-			remove_action( 'http_api_curl', $apply, PHP_INT_MAX );
+			$guard->in_flight = false;
+			remove_action( 'requests-requests.before_request', $before_request, PHP_INT_MAX );
+			remove_action( 'http_api_curl', $identify, PHP_INT_MAX );
+			remove_action( 'requests-curl.before_send', $before_send, PHP_INT_MAX );
+			remove_action( 'requests-fsockopen.remote_socket', $block_socket, PHP_INT_MAX );
 			remove_filter( 'pre_http_request', $observe, PHP_INT_MAX );
-			remove_filter( 'http_api_transports', $only_curl, PHP_INT_MAX );
 		}
-		if ( $state->real_send && ! $state->ch instanceof \CurlHandle ) {
-			// A request went out through a transport that did not apply the pin: discard it and refuse further requests.
+		if ( null !== $guard->error ) {
+			return $guard->error;
+		}
+		if ( ! $guard->real_send ) {
+			// Another filter answered without any transport running, so UrlSniff sent nothing.
+			return $response;
+		}
+		if ( ! $guard->pinned || ! $guard->handle instanceof \CurlHandle ) {
+			// Secondary safeguard: a transport ran without the confirmed pin. Discard and refuse further requests.
 			self::$pinning_failed = true;
 			return new \WP_Error( 'urlsniff_pinning_unavailable', __( 'The HTTP transport did not allow DNS pinning, so the result was discarded and further requests are blocked.', 'urlsniff' ) );
 		}
-		if ( is_wp_error( $response ) || ! $state->ch instanceof \CurlHandle ) {
+		if ( is_wp_error( $response ) ) {
 			return $response;
 		}
-		// Defence in depth: confirm the socket really connected to one of the validated addresses.
+		// Secondary safeguard: confirm the socket really connected to one of the validated addresses.
 		try {
-			$peer = curl_getinfo( $state->ch, CURLINFO_PRIMARY_IP ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_getinfo -- Read-only check of the connected peer on the handle WordPress exposes via http_api_curl.
+			$peer = curl_getinfo( $guard->handle, CURLINFO_PRIMARY_IP ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_getinfo -- Read-only check of the connected peer on the handle WordPress exposes via http_api_curl.
 		} catch ( \Throwable $e ) {
 			$peer = '';
 		}
-		if ( is_string( $peer ) && '' !== $peer && ! self::ip_in_list( $peer, $prepared['pin'] ) ) {
+		if ( ! is_string( $peer ) || ! self::ip_in_list( $peer, $prepared['pin'] ) ) {
 			return new \WP_Error( 'urlsniff_unexpected_peer', __( 'The connection did not use the validated address, so the result was discarded.', 'urlsniff' ) );
 		}
 		return $response;
 	}
 
 	/**
-	 * Apply DNS pinning and protocol limits to a cURL handle.
+	 * Install the DNS pin and connection limits on a cURL handle and confirm every option.
+	 *
+	 * The handle must already target the validated host and port. Nothing is installed unless all inputs are
+	 * valid, and the result is an error as soon as any option is refused, so the caller can neutralise the handle.
+	 *
+	 * @param \CurlHandle $handle cURL handle.
+	 * @param string      $host Validated host (hostname, or an IP literal when $resolve is false).
+	 * @param int         $port Validated port.
+	 * @param string[]    $ips Validated addresses the connection may use.
+	 * @param bool        $resolve Whether to install CURLOPT_RESOLVE (false for IP-literal URLs).
+	 * @return true|\WP_Error
+	 */
+	public static function install_pin( $handle, $host, $port, $ips, $resolve = true ) {
+		if ( ! $handle instanceof \CurlHandle ) {
+			return self::pin_error( __( 'no cURL handle', 'urlsniff' ) );
+		}
+		$host  = strtolower( trim( (string) $host, '[]' ) );
+		$port  = (int) $port;
+		$ips   = array_values( (array) $ips );
+		$valid = array_filter( $ips, array( self::class, 'is_ip' ) );
+		if ( $port < 1 || $port > 65535 || ! $ips || count( $valid ) !== count( $ips ) ) {
+			return self::pin_error( __( 'invalid pinned address', 'urlsniff' ) );
+		}
+		if ( $resolve ? ( self::is_ip( $host ) || self::validate_hostname( $host ) !== $host ) : ( ! self::is_ip( $host ) || ! self::ip_in_list( $host, $ips ) ) ) {
+			return self::pin_error( __( 'invalid pinned host', 'urlsniff' ) );
+		}
+		try {
+			$target = curl_getinfo( $handle, CURLINFO_EFFECTIVE_URL ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_getinfo -- Reads the URL the handle is about to request.
+		} catch ( \Throwable $e ) {
+			$target = '';
+		}
+		if ( ! is_string( $target ) || ! self::url_targets( $target, $host, $port ) ) {
+			return self::pin_error( __( 'the request does not target the validated host', 'urlsniff' ) );
+		}
+		$options = array();
+		if ( $resolve ) {
+			$addresses = array_map(
+				static function ( $ip ) {
+					return false !== strpos( $ip, ':' ) ? '[' . $ip . ']' : $ip;
+				},
+				$ips
+			);
+			$options[] = array( CURLOPT_RESOLVE, array( $host . ':' . $port . ':' . implode( ',', $addresses ) ) );
+		}
+		// A direct connection is required: an empty proxy also overrides proxy environment variables.
+		$options[] = array( CURLOPT_PROXY, '' );
+		if ( defined( 'CURLOPT_CONNECT_TO' ) ) {
+			$options[] = array( CURLOPT_CONNECT_TO, array() );
+		}
+		$options[] = array( CURLOPT_FOLLOWLOCATION, false );
+		$options[] = array( CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS );
+		$options[] = array( CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS );
+		$setopt    = self::$setopt ?? 'curl_setopt';
+		foreach ( $options as $option ) {
+			try {
+				$applied = call_user_func( $setopt, $handle, $option[0], $option[1] );
+			} catch ( \Throwable $e ) {
+				$applied = false;
+			}
+			if ( true !== $applied ) {
+				return self::pin_error( __( 'a required cURL option was refused', 'urlsniff' ) );
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Backward-compatible wrapper around install_pin().
 	 *
 	 * @param \CurlHandle $handle cURL handle.
 	 * @param string      $host Host being requested.
 	 * @param int         $port Port being requested.
 	 * @param string[]    $ips Validated addresses to connect to.
-	 * @return void
+	 * @return bool Whether the pin was installed and confirmed.
 	 */
 	public static function pin_handle( $handle, $host, $port, $ips ) {
-		$addresses = array_map(
-			static function ( $ip ) {
-				return false !== strpos( $ip, ':' ) ? '[' . $ip . ']' : $ip;
-			},
-			$ips
-		);
-		curl_setopt( $handle, CURLOPT_RESOLVE, array( $host . ':' . (int) $port . ':' . implode( ',', $addresses ) ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- Required for DNS pinning.
-		curl_setopt( $handle, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt
-		curl_setopt( $handle, CURLOPT_FOLLOWLOCATION, false ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt
+		return true === self::install_pin( $handle, $host, $port, $ips, ! self::is_ip( trim( (string) $host, '[]' ) ) );
+	}
+
+	/**
+	 * Build the error returned when a pin cannot be installed.
+	 *
+	 * @param string $detail Short reason.
+	 * @return \WP_Error
+	 */
+	private static function pin_error( $detail ) {
+		/* translators: %s: short technical reason. */
+		return new \WP_Error( 'urlsniff_pinning_unavailable', sprintf( __( 'DNS pinning could not be confirmed (%s), so the request was not sent.', 'urlsniff' ), $detail ) );
+	}
+
+	/**
+	 * Make a cURL handle fail before any DNS lookup or connection.
+	 *
+	 * Disabling every protocol and replacing the URL makes curl_exec() reject the request while parsing it. Uses
+	 * curl_setopt() directly (never the replaceable setter) because this is the safety net.
+	 *
+	 * @param mixed $handle cURL handle.
+	 * @return void
+	 * @throws \WpOrg\Requests\Exception Only if the handle cannot be neutralised at all (last resort).
+	 */
+	private static function neutralise( $handle ) {
+		$neutralised = false;
+		if ( $handle instanceof \CurlHandle ) {
+			$blockers = array(
+				CURLOPT_PROTOCOLS => 0,
+				CURLOPT_URL       => 'urlsniff-blocked:',
+			);
+			foreach ( $blockers as $option => $value ) {
+				try {
+					$neutralised = curl_setopt( $handle, $option, $value ) || $neutralised; // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- Blocks an unpinned request before it is sent.
+				} catch ( \Throwable $e ) {
+					unset( $e );
+				}
+			}
+		}
+		if ( ! $neutralised ) {
+			// Last resort: abort the transport. WordPress converts this into a WP_Error before anything is sent.
+			throw new \WpOrg\Requests\Exception( 'UrlSniff refused to send an unpinned request.', 'urlsniff_pinning' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal exception, converted to a WP_Error by WordPress.
+		}
+	}
+
+	/**
+	 * Whether a URL targets the given host and port.
+	 *
+	 * @param string $url URL.
+	 * @param string $host Expected host (hostname or IP literal).
+	 * @param int    $port Expected port.
+	 * @return bool
+	 */
+	private static function url_targets( $url, $host, $port ) {
+		$parts = wp_parse_url( (string) $url );
+		if ( ! is_array( $parts ) || empty( $parts['host'] ) || empty( $parts['scheme'] ) ) {
+			return false;
+		}
+		$scheme = strtolower( $parts['scheme'] );
+		if ( ! in_array( $scheme, array( 'http', 'https' ), true ) ) {
+			return false;
+		}
+		$url_port = isset( $parts['port'] ) ? (int) $parts['port'] : ( 'https' === $scheme ? 443 : 80 );
+		if ( (int) $port !== $url_port ) {
+			return false;
+		}
+		$url_host = strtolower( rtrim( trim( $parts['host'], '[]' ), '.' ) );
+		$expected = strtolower( rtrim( trim( (string) $host, '[]' ), '.' ) );
+		if ( self::is_ip( $url_host ) || self::is_ip( $expected ) ) {
+			return self::is_ip( $url_host ) && self::ip_in_list( $url_host, array( $expected ) );
+		}
+		return '' !== $url_host && $url_host === $expected;
 	}
 
 	/**
 	 * Confirm this server can guarantee DNS pinning; otherwise the request must not be sent.
 	 *
-	 * Uses the Requests library bundled with WordPress 6.2+ (the transport behind the WordPress HTTP API), so it
-	 * works with both the legacy WP_Http_Curl transport (WordPress < 6.4) and the Requests cURL transport.
-	 *
 	 * @param string $url Request URL.
 	 * @return true|\WP_Error
 	 */
 	private static function pinning_supported( $url ) {
-		$error     = new \WP_Error( 'urlsniff_pinning_unavailable', __( 'Safe DNS pinning is unavailable on this server (cURL is required and HTTP proxies are not supported), so the request was not sent.', 'urlsniff' ) );
-		$available = ! self::$pinning_failed && function_exists( 'curl_init' ) && defined( 'CURLOPT_RESOLVE' ) && class_exists( '\WpOrg\Requests\Transport\Curl' ) && \WpOrg\Requests\Transport\Curl::test();
-		if ( $available && class_exists( '\WP_HTTP_Proxy' ) ) {
-			$proxy = new \WP_HTTP_Proxy();
-			/**
-			 * Filters whether UrlSniff may send requests through the configured HTTP proxy.
-			 * A proxy resolves DNS itself, so pinning is impossible; the default is false (fail closed).
-			 *
-			 * @param bool $allow Whether to allow proxied requests.
-			 */
-			if ( $proxy->is_enabled() && $proxy->send_through_proxy( $url ) && ! apply_filters( 'urlsniff_allow_proxied_requests', false ) ) {
-				$available = false;
-			}
+		$issue = self::transport_issue( $url );
+		if ( '' === $issue && self::$pinning_failed ) {
+			$issue = __( 'An earlier request ignored DNS pinning, so UrlSniff stopped sending requests for the rest of this run.', 'urlsniff' );
 		}
 		/**
 		 * Filters whether DNS pinning is available. Intended for tests and hosts with unusual transports.
-		 * Returning true cannot force pinning: a transport that does not apply the pin is still detected and discarded.
+		 * It can only switch pinning off; it cannot enable requests when the requirements are not met.
 		 *
 		 * @param bool $available Whether pinning is available.
 		 */
-		return apply_filters( 'urlsniff_pinning_available', $available ) ? true : $error;
+		if ( '' === $issue && ! apply_filters( 'urlsniff_pinning_available', true ) ) {
+			$issue = self::requirement_message( 'curl' );
+		}
+		return '' === $issue ? true : new \WP_Error( 'urlsniff_pinning_unavailable', $issue );
+	}
+
+	/**
+	 * Describe why this server cannot send DNS-pinned requests, or return an empty string when it can.
+	 *
+	 * Shared by the request path and the dashboard dependency notice, so both always say the same thing.
+	 *
+	 * @param string $url Optional URL; without one the check covers any HTTPS destination.
+	 * @return string
+	 */
+	public static function transport_issue( $url = '' ) {
+		if ( ! function_exists( 'curl_init' ) || ! function_exists( 'curl_exec' ) || ! defined( 'CURLOPT_RESOLVE' ) || ! class_exists( '\WpOrg\Requests\Transport\Curl' ) ) {
+			return self::requirement_message( 'curl' );
+		}
+		$https = '' === $url || 0 === stripos( (string) $url, 'https://' );
+		if ( ! \WpOrg\Requests\Transport\Curl::test( $https ? array( 'ssl' => true ) : array() ) ) {
+			return self::requirement_message( 'curl' );
+		}
+		if ( class_exists( '\WP_HTTP_Proxy' ) ) {
+			$proxy = new \WP_HTTP_Proxy();
+			if ( $proxy->is_enabled() && ( '' === $url || $proxy->send_through_proxy( $url ) ) ) {
+				return self::requirement_message( 'proxy' );
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * Buyer-facing text for an unmet hosting requirement. The user guide and readme use the same wording.
+	 *
+	 * @param string $requirement Requirement key: curl or proxy.
+	 * @return string
+	 */
+	public static function requirement_message( $requirement ) {
+		if ( 'proxy' === $requirement ) {
+			return __( 'WordPress is configured to send requests through an HTTP proxy (WP_PROXY_HOST). UrlSniff needs a direct outbound connection so each check connects only to the addresses it validated. Checks that would use the proxy are shown as Blocked and are not sent. Ask your host for direct outbound HTTP/HTTPS access.', 'urlsniff' );
+		}
+		return __( 'UrlSniff needs the PHP cURL extension (with SSL support for HTTPS links) to check links safely. Until it is available, every check is shown as Blocked and no request is sent. Ask your host to enable PHP cURL.', 'urlsniff' );
 	}
 
 	/**

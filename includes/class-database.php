@@ -17,8 +17,14 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @package UrlSniff
  */
 final class Database {
-	const DB_VERSION     = '2';
+	const DB_VERSION     = '3';
 	const OPTION_VERSION = 'urlsniff_db_version';
+
+	/**
+	 * How a result's URL was resolved from the content reference: 0 = against the site home URL (UrlSniff 1.1.1
+	 * and earlier), 1 = against the post's permalink. Rows saved before 1.2.0 keep 0 after the upgrade.
+	 */
+	const URL_RESOLUTION = 1;
 
 	/**
 	 * Get the result table name.
@@ -82,6 +88,7 @@ final class Database {
 			final_url text NOT NULL,
 			status varchar(20) NOT NULL DEFAULT 'pending',
 			error text NOT NULL,
+			url_resolution tinyint(3) unsigned NOT NULL DEFAULT 0,
 			checked_at datetime NULL,
 			updated_at datetime NOT NULL,
 			PRIMARY KEY  (id),
@@ -263,14 +270,16 @@ final class Database {
 	 */
 	public static function save_result( $post_id, $item, $check ) {
 		global $wpdb;
-		$url   = esc_url_raw( $item['url'], array( 'http', 'https' ) );
-		$hash  = hash( 'sha256', $item['type'] . '|' . $url );
-		$now   = current_time( 'mysql', true );
-		$table = self::table_name();
+		$url        = esc_url_raw( $item['url'], array( 'http', 'https' ) );
+		$hash       = hash( 'sha256', $item['type'] . '|' . $url );
+		$now        = current_time( 'mysql', true );
+		$table      = self::table_name();
+		$resolution = isset( $item['url_resolution'] ) ? min( self::URL_RESOLUTION, absint( $item['url_resolution'] ) ) : self::URL_RESOLUTION;
+		// An existing row keeps its url_resolution: a recheck does not change how its URL was derived.
 		return false !== $wpdb->query(
 			$wpdb->prepare(
-				'INSERT INTO %i (post_id,url_hash,url,link_text,link_type,status_code,final_url,status,error,checked_at,updated_at)
-				VALUES (%d,%s,%s,%s,%s,%d,%s,%s,%s,%s,%s)
+				'INSERT INTO %i (post_id,url_hash,url,link_text,link_type,status_code,final_url,status,error,url_resolution,checked_at,updated_at)
+				VALUES (%d,%s,%s,%s,%s,%d,%s,%s,%s,%d,%s,%s)
 				ON DUPLICATE KEY UPDATE url=%s,link_text=%s,link_type=%s,status_code=%d,final_url=%s,status=%s,error=%s,checked_at=%s,updated_at=%s',
 				$table,
 				$post_id,
@@ -282,6 +291,7 @@ final class Database {
 				esc_url_raw( $check['final_url'] ),
 				sanitize_key( $check['status'] ),
 				sanitize_text_field( $check['error'] ),
+				$resolution,
 				$now,
 				$now,
 				$url,
