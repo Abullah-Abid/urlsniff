@@ -64,6 +64,9 @@ function set_transient( $key, $value, $ttl ) {
 // Url_Checker only calls Scanner::is_internal() for the trusted local-origin exception.
 eval( 'namespace UrlSniff; final class Scanner { public static function is_internal( $url ) { return 0 === strpos( $url, "http://localhost/" ); } }' );
 
+// Stand-in for the WordPress Requests cURL transport, which transport_issue() consults.
+eval( 'namespace WpOrg\Requests\Transport; final class Curl { public static function test( $capabilities = array() ) { return true; } }' );
+
 require dirname( __DIR__, 2 ) . '/includes/class-url-checker.php';
 
 use UrlSniff\Url_Checker;
@@ -187,6 +190,26 @@ check( 'NXDOMAIN reported as urlsniff_dns_nxdomain', 'urlsniff_dns_nxdomain' ===
 $start = microtime( true );
 check( 'DNS timeout fails closed', 'urlsniff_dns_timeout' === code( Url_Checker::prepare( 'http://silent.test/', false, 1 ) ) );
 check( 'DNS timeout respects the budget', microtime( true ) - $start < 1.6 );
+// Shared DNS deadline: two silent servers split one fractional budget, and the native fallback is skipped.
+add_filter_stub( 'urlsniff_dns_nameservers', fn() => array( '127.0.0.1', '127.0.0.1' ) );
+$start = microtime( true );
+$r     = Url_Checker::resolve_host( 'silent.test', 0.6 );
+$took  = microtime( true ) - $start;
+check( 'two silent servers share one fractional budget => timeout', 'urlsniff_dns_timeout' === code( $r ) );
+check( sprintf( 'shared DNS deadline holds (%.2fs for a 0.6s budget)', $took ), $took < 1.0 );
+$native_called = false;
+add_filter_stub( 'urlsniff_native_dns_min_time', function ( $min ) use ( &$native_called ) {
+	$native_called = true;
+	return $min;
+} );
+// A truncated UDP reply makes UDP unusable, which is when the native resolver would be the fallback.
+$r = Url_Checker::resolve_host( 'trunc.test', 0.5 );
+check( 'native fallback is not started when less than its minimum budget remains', 'urlsniff_dns_timeout' === code( $r ) && $native_called );
+add_filter_stub( 'urlsniff_native_dns_min_time', fn( $min ) => 0.0 );
+$r = Url_Checker::resolve_host( 'trunc.test', 0.5 );
+check( 'native fallback runs when enough budget remains (control)', 'urlsniff_dns_timeout' !== code( $r ) );
+add_filter_stub( 'urlsniff_native_dns_min_time', fn( $min ) => $min );
+add_filter_stub( 'urlsniff_dns_nameservers', fn() => array( '127.0.0.1' ) );
 foreach ( array( 'http://127.0.0.1/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[fd00::1]/', 'http://10.0.0.1:80/', 'http://0.0.0.0/' ) as $url ) {
 	check( "blocks literal $url", 'urlsniff_private_host' === code( Url_Checker::prepare( $url ) ) );
 }
@@ -255,6 +278,60 @@ $wrong_port = $fetch( "http://pinned.invalid:$hport/", array( 'pinned.invalid', 
 check( 'pin is port-specific (wrong port => no pin => fails)', false === $wrong_port['body'] );
 $multi = $fetch( "http://pinned.invalid:$hport/", array( 'pinned.invalid', $hport, array( '2001:db8::1', '127.0.0.1' ) ) );
 check( 'multiple addresses (v6 first, unreachable) fall back within the pinned set', 'host=pinned.invalid:' . $hport === $multi['body'] );
+
+// Background batches must never start the operating-system resolver, which cannot be time-limited.
+add_filter_stub( 'urlsniff_native_dns_min_time', fn( $min ) => 0.0 );
+$r = Url_Checker::resolve_host( 'trunc.test', 2, false );
+check( 'allow_native=false: unusable UDP DNS gives an error, never a native lookup', 'urlsniff_dns_unbounded' === code( $r ) );
+$r = Url_Checker::prepare( 'http://trunc.test/', false, 2, false );
+check( 'prepare() passes allow_native=false down to the resolver', 'urlsniff_dns_unbounded' === code( $r ) );
+add_filter_stub( 'urlsniff_native_dns_min_time', fn( $min ) => $min );
+// libcurl 7.59.0 is the oldest version whose CURLOPT_RESOLVE accepts several (and bracketed IPv6) addresses.
+$ver = new ReflectionProperty( Url_Checker::class, 'curl_version' );
+$ver->setAccessible( true );
+foreach ( array( 0x073A00 => false, 0x073B00 => true, 0x080000 => true, 0x070000 => false ) as $number => $accepted ) {
+	$ver->setValue( null, array( 'version_number' => $number ) );
+	check( sprintf( 'libcurl %06x is %s', $number, $accepted ? 'accepted' : 'refused before any request' ), $accepted ? '' === Url_Checker::transport_issue( 'http://x.test/' ) : Url_Checker::requirement_message( 'curl_version' ) === Url_Checker::transport_issue( 'http://x.test/' ) );
+}
+$ver->setValue( null, array() );
+check( 'a missing libcurl version number is refused', Url_Checker::requirement_message( 'curl_version' ) === Url_Checker::transport_issue( 'http://x.test/' ) );
+$ver->setValue( null, null );
+check( 'the running libcurl is accepted (test host requirement)', '' === Url_Checker::transport_issue( 'http://x.test/' ) );
+
+// install_pin(): every option must be applied and confirmed, otherwise nothing is pinned.
+$handle = function ( $url ) {
+	$ch = curl_init( $url );
+	curl_setopt_array( $ch, array( CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 5, CURLOPT_CONNECTTIMEOUT => 3 ) );
+	return $ch;
+};
+$ch = $handle( "http://pinned.invalid:$hport/" );
+check( 'install_pin confirms a valid pin', true === Url_Checker::install_pin( $ch, 'pinned.invalid', $hport, array( '127.0.0.1' ) ) );
+check( 'confirmed pin connects to the pinned address', 'host=pinned.invalid:' . $hport === curl_exec( $ch ) );
+check( 'install_pin rejects a host the handle does not target', is_wp_error( Url_Checker::install_pin( $handle( "http://other.invalid:$hport/" ), 'pinned.invalid', $hport, array( '127.0.0.1' ) ) ) );
+check( 'install_pin rejects a non-IP pinned address', is_wp_error( Url_Checker::install_pin( $handle( "http://pinned.invalid:$hport/" ), 'pinned.invalid', $hport, array( 'evil.example' ) ) ) );
+check( 'install_pin rejects an empty address list', is_wp_error( Url_Checker::install_pin( $handle( "http://pinned.invalid:$hport/" ), 'pinned.invalid', $hport, array() ) ) );
+check( 'install_pin rejects a non-handle', is_wp_error( Url_Checker::install_pin( null, 'pinned.invalid', $hport, array( '127.0.0.1' ) ) ) );
+check( 'install_pin for an IP literal requires the IP in the pin list', is_wp_error( Url_Checker::install_pin( $handle( "http://127.0.0.1:$hport/" ), '127.0.0.1', $hport, array( '127.0.0.2' ), false ) ) );
+$seam = new ReflectionProperty( Url_Checker::class, 'setopt' );
+$seam->setAccessible( true );
+foreach ( array( 'refused' => fn( $h, $o, $v ) => CURLOPT_RESOLVE === $o ? false : curl_setopt( $h, $o, $v ), 'threw' => function ( $h, $o, $v ) {
+	if ( CURLOPT_PROXY === $o ) {
+		throw new ValueError( 'simulated' );
+	}
+	return curl_setopt( $h, $o, $v );
+} ) as $label => $fake ) {
+	$seam->setValue( null, $fake );
+	$r = Url_Checker::install_pin( $handle( "http://pinned.invalid:$hport/" ), 'pinned.invalid', $hport, array( '127.0.0.1' ) );
+	check( "install_pin fails when a cURL option is $label", is_wp_error( $r ) && false !== strpos( $r->get_error_message(), 'was not sent' ) );
+}
+$seam->setValue( null, null );
+// neutralise(): a handle that could not be pinned never opens a connection.
+$neutralise = new ReflectionMethod( Url_Checker::class, 'neutralise' );
+$neutralise->setAccessible( true );
+$ch = $handle( "http://127.0.0.1:$hport/" );
+$neutralise->invoke( null, $ch );
+$body = curl_exec( $ch );
+check( 'neutralised handle sends nothing (no body, no peer, no connection)', false === $body && '' === (string) curl_getinfo( $ch, CURLINFO_PRIMARY_IP ) && 0 === curl_getinfo( $ch, CURLINFO_NUM_CONNECTS ) );
 
 // ---------------------------------------------------------------- Clean up.
 foreach ( array( $dns, $http ) as $process ) {

@@ -12,12 +12,22 @@ UrlSniff is a lightweight, privacy-first WordPress plugin for auditing broken li
 
 - Daily, weekly, or 30-day automatic scans in bounded batches.
 - Internal and external links, image URLs, redirect destinations, and HTTP status reporting.
-- SSRF-aware URL validation with bounded UDP DNS lookups, IPv4/IPv6 private-range blocking, DNS-pinned requests, same-origin local-site checks, request timeouts, and response-size limits. If UDP DNS is unavailable, the native resolver uses the host operating system's timeout behavior.
-- Search, status filters, pagination, rechecks, inline URL editing, unlinking, result dismissal, and CSV export.
-- Unlimited scan-summary history with broken-link trends and configurable scan exclusions; browse history in bounded pages and clear it without deleting current results.
+- SSRF-aware URL validation with bounded UDP DNS lookups, IPv4/IPv6 private-range blocking, DNS pinning confirmed before any connection (first request and every redirect), same-origin local-site checks, a per-check time budget, and response-size limits.
+- Search, status filters, pagination, rechecks, inline URL editing, unlinking, result dismissal, and a consistent CSV export of the current audit (the most recent scan's detailed results).
+- Unlimited scan-summary history (counts only; earlier scans' detailed results are not kept) with broken-link trends and configurable scan exclusions; browse history in bounded pages and clear it without deleting current results.
 - Reviewed bulk link replacements with proposed URLs, preview, and explicit confirmation.
 - Scan-aware dashboard controls, clearable scan-history summaries, and direct email support.
 - Admin settings and uninstall cleanup.
+
+## Hosting requirements
+
+- PHP DOM extension (`ext-dom`) to read links and images from content.
+- PHP cURL extension with SSL support and libcurl 7.59.0 or newer, used to pin each connection to the validated addresses.
+- PHP `max_execution_time` of at least 10 seconds, or unlimited (30 seconds or more recommended). A scan whose batches repeatedly have no time to check any URL is stopped with a clear error and its saved results are kept.
+- A direct outbound HTTP/HTTPS connection. If WordPress uses an HTTP proxy (`WP_PROXY_HOST`), checks that would go through it are shown as Blocked and are not sent, because a proxy chooses the destination address itself.
+- WP-Cron for background batches.
+
+See the Requirements section of [readme.txt](readme.txt) and [USER-GUIDE.md](USER-GUIDE.md) for the exact dashboard messages.
 
 ## Installation
 
@@ -47,7 +57,7 @@ UrlSniff is licensed under the GNU General Public License, version 2 or (at your
 that own the plugin's custom tables. UrlSniff stores results in `{prefix}urlsniff_results` and
 `{prefix}urlsniff_scan_history`, for which WordPress has no API, every query uses `$wpdb->prepare()` with `%i`
 identifiers (the `PreparedSQL` sniffs stay active), and results change on every scan so caching them would show
-stale data. Likewise `curl_setopt()` (DNS pinning through the `http_api_curl` hook) and the UDP DNS
+stale data. Likewise `curl_setopt()` (DNS pinning through the `requests-curl.before_send` hook) and the UDP DNS
 resolver are the only way to guarantee that the validated IP is the one that is connected to.
 
 ## Running the tests

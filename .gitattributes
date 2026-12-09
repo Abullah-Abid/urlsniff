@@ -1,0 +1,18 @@
+# Keep every text file LF in the repository and in working copies, on Windows and Linux.
+* text=auto eol=lf
+
+# Binary assets are never converted.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.zip binary
+*.gz binary
+*.pdf binary
+*.mo binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary

@@ -392,33 +392,32 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Verify batch scheduling failures mark scans interrupted.
+	 * Verify a batch scheduling failure is reported and leaves the previous scan state untouched.
+	 *
+	 * Before 1.2.0 the new scan was written (and the old results deleted) before the first batch was enqueued, so a
+	 * scheduling failure left an interrupted, empty scan. The scan must now not start at all.
 	 *
 	 * @return void
 	 */
-	public function test_scan_reports_batch_schedule_failure_as_interrupted() {
+	public function test_scan_reports_batch_schedule_failure_without_starting() {
 		\UrlSniff\Database::activate();
 		self::factory()->post->create();
+		delete_option( \UrlSniff\Scanner::STATE_OPTION );
 		add_filter( 'pre_schedule_event', array( $this, 'fail_batch_schedule' ), 10, 3 );
 		try {
 			$result  = \UrlSniff\Scanner::instance()->start();
-			$state   = get_option( \UrlSniff\Scanner::STATE_OPTION );
-			$history = $GLOBALS['wpdb']->get_row(
-				$GLOBALS['wpdb']->prepare(
-					'SELECT scan_id FROM ' . \UrlSniff\Database::history_table_name() . ' WHERE scan_id=%s',
-					$state['scan_id']
-				),
-				ARRAY_A
-			);
+			$state   = get_option( \UrlSniff\Scanner::STATE_OPTION, 'missing' );
+			$history = \UrlSniff\Database::get_scan_history();
 		} finally {
 			remove_filter( 'pre_schedule_event', array( $this, 'fail_batch_schedule' ), 10 );
 		}
 
 		$this->assertWPError( $result );
 		$this->assertSame( 'urlsniff_batch_schedule_failed', $result->get_error_code() );
-		$this->assertFalse( $state['active'] );
-		$this->assertSame( 'interrupted', $state['status'] );
-		$this->assertSame( $state['scan_id'], $history['scan_id'] );
+		$this->assertStringContainsString( 'previous results were kept', $result->get_error_message() );
+		$this->assertSame( 'missing', $state, 'No new scan state may be written when the first batch cannot be enqueued.' );
+		$this->assertSame( array(), $history );
+		$this->assertFalse( wp_next_scheduled( 'urlsniff_process_batch' ) );
 	}
 
 	/**
