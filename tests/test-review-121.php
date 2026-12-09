@@ -976,4 +976,107 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 		$this->assertStringNotContainsString( 'The 1.2.0 wording', $changelog );
 		$this->assertStringNotContainsString( 'The 1.2.0 wording', $readme );
 	}
+
+	/**
+	 * A bulk fix whose request loses the scan lock before the write changes nothing and clears nothing.
+	 *
+	 * @return void
+	 */
+	public function test_bulk_fix_writes_nothing_when_the_lock_is_lost() {
+		$post = self::factory()->post->create( array( 'post_content' => '<a href="https://a.example/x">First</a>' ) );
+		$a    = $this->save_row( $post, 'https://a.example/x' );
+
+		$steal = static function () {
+			update_option( Scanner::LOCK_OPTION, 'someone-else|' . time() . '|' . Scanner::LOCK_TTL, false );
+		};
+		add_action( 'urlsniff_bulk_before_write', $steal );
+		add_filter( 'wp_insert_post_data', array( $this, 'count_post_update' ) );
+		$response = $this->bulk(
+			array(
+				array(
+					'id'  => $a,
+					'url' => 'https://b.example/x',
+				),
+			)
+		);
+		remove_filter( 'wp_insert_post_data', array( $this, 'count_post_update' ) );
+		remove_action( 'urlsniff_bulk_before_write', $steal );
+
+		$this->assertTrue( $response['success'], wp_json_encode( $response ) );
+		$this->assertFalse( $response['data']['fix_results'][0]['success'] );
+		$this->assertStringContainsString( 'no longer owns', $response['data']['fix_results'][0]['message'] );
+		$this->assertSame( 0, $this->post_updates );
+		$this->assertSame( '<a href="https://a.example/x">First</a>', get_post( $post )->post_content );
+		$this->assertSame( 1, $this->result_count() );
+		$this->assertStringStartsWith( 'someone-else|', (string) get_option( Scanner::LOCK_OPTION ), 'The other owner\'s lock is not released by this request.' );
+	}
+
+	/**
+	 * A CSV export that loses the lock during its last chunk returns an error instead of a complete-looking file.
+	 *
+	 * @return void
+	 */
+	public function test_csv_export_reports_lost_lock_ownership() {
+		$post = self::factory()->post->create( array( 'post_content' => '<a href="https://example.com/">x</a>' ) );
+		$this->seed_audit();
+		$this->bulk_rows( $post, 3, 'previous-scan', 'lost.example' );
+		$steal = static function () {
+			update_option( Scanner::LOCK_OPTION, 'someone-else|' . time() . '|' . Scanner::LOCK_TTL, false );
+		};
+		add_action( 'urlsniff_csv_chunk_written', $steal );
+		$export = $this->export_rows();
+		remove_action( 'urlsniff_csv_chunk_written', $steal );
+
+		$this->assertWPError( $export['result'] );
+		$this->assertSame( 'urlsniff_scan_ownership_lost', $export['result']->get_error_code() );
+	}
+
+	/**
+	 * A database read failure in a later chunk is an error, never a silently truncated export.
+	 *
+	 * @return void
+	 */
+	public function test_csv_export_reports_a_read_failure() {
+		$post = self::factory()->post->create( array( 'post_content' => '<a href="https://example.com/">x</a>' ) );
+		$this->seed_audit();
+		$this->bulk_rows( $post, 620, 'previous-scan', 'fail.example' );
+		$chunks = 0;
+		$break  = function () use ( &$chunks ) {
+			++$chunks;
+			if ( 1 === $chunks ) {
+				add_filter(
+					'query',
+					static function ( $query ) {
+						return false !== strpos( $query, 'LIMIT 500' ) ? 'SELECT * FROM urlsniff_table_that_does_not_exist' : $query;
+					}
+				);
+			}
+		};
+		add_action( 'urlsniff_csv_chunk_written', $break );
+		$suppress = $GLOBALS['wpdb']->suppress_errors( true );
+		$export   = $this->export_rows();
+		$GLOBALS['wpdb']->suppress_errors( $suppress );
+		remove_action( 'urlsniff_csv_chunk_written', $break );
+
+		$this->assertWPError( $export['result'] );
+		$this->assertSame( 'urlsniff_csv_read_failed', $export['result']->get_error_code() );
+	}
+
+	/**
+	 * A genuinely empty result table is a valid CSV with only the header row, not an error.
+	 *
+	 * @return void
+	 */
+	public function test_csv_export_of_an_empty_audit_is_a_header_only_file() {
+		global $wpdb;
+		$this->seed_audit();
+		$wpdb->query( $wpdb->prepare( 'DELETE FROM %i', Database::table_name() ) );
+		$this->assertSame( 0, $this->result_count() );
+
+		$export = $this->export_rows();
+		$this->assertTrue( $export['result'] );
+		$this->assertCount( 1, $export['rows'], 'Only the header row.' );
+		$this->assertSame( 'URL', $export['rows'][0][0] );
+		$this->assertFalse( get_option( Scanner::LOCK_OPTION ), 'The lock is released.' );
+	}
 }

@@ -306,8 +306,8 @@ final class Admin {
 		}
 		// All selected replacements are matched against the same original content of each post and applied in one update per post.
 		$results = Scanner::instance()->when_idle(
-			function () use ( $validated ) {
-				return $this->apply_bulk_fixes( $validated );
+			function ( $lock ) use ( $validated ) {
+				return $this->apply_bulk_fixes( $validated, $lock );
 			}
 		);
 		if ( is_wp_error( $results ) ) {
@@ -349,10 +349,11 @@ final class Admin {
 	 * Every replacement of a post is matched against the same original content, so a chain such as A to B and B to C
 	 * changes the original A into B and the original B into C, whatever the selection order. Caller holds the scan lock.
 	 *
-	 * @param array $fixes Validated fixes in selection order (id and url).
+	 * @param array  $fixes Validated fixes in selection order (id and url).
+	 * @param string $lock  Scan lock value held by this request.
 	 * @return array One result per fix, in selection order.
 	 */
-	private function apply_bulk_fixes( $fixes ) {
+	private function apply_bulk_fixes( $fixes, $lock ) {
 		$results = array();
 		$by_post = array();
 		foreach ( $fixes as $index => $fix ) {
@@ -367,7 +368,7 @@ final class Admin {
 			);
 		}
 		foreach ( $by_post as $post_id => $entries ) {
-			foreach ( $this->apply_post_replacements( $post_id, $entries ) as $index => $outcome ) {
+			foreach ( $this->apply_post_replacements( $post_id, $entries, $lock ) as $index => $outcome ) {
 				$results[ $index ] = $outcome;
 			}
 		}
@@ -381,11 +382,12 @@ final class Admin {
 	 * replacement that was written. A replacement that cannot be matched, is outdated, or targets a link that another
 	 * selected replacement also targets is reported as failed while the others still apply.
 	 *
-	 * @param int   $post_id Post identifier.
-	 * @param array $entries Entries keyed by selection index: fix (id, url) and row (saved result).
+	 * @param int    $post_id Post identifier.
+	 * @param array  $entries Entries keyed by selection index: fix (id, url) and row (saved result).
+	 * @param string $lock    Scan lock value held by this request.
 	 * @return array Result entries keyed by selection index.
 	 */
-	private function apply_post_replacements( $post_id, $entries ) {
+	private function apply_post_replacements( $post_id, $entries, $lock ) {
 		$outcomes = array();
 		$post     = get_post( $post_id );
 
@@ -468,6 +470,13 @@ final class Admin {
 		 * @param int $post_id Post identifier.
 		 */
 		do_action( 'urlsniff_bulk_before_write', $post_id );
+		// Renew the lease and confirm this request still owns the lock before anything is written.
+		if ( ! Scanner::instance()->refresh_lock( $lock ) ) {
+			foreach ( array_keys( $pending ) as $index ) {
+				$fail( $index, __( 'This request no longer owns the scan lock, so nothing was changed. Start a new scan and review the links again.', 'urlsniff' ) );
+			}
+			return $outcomes;
+		}
 		global $wpdb;
 		$current = $wpdb->get_var( $wpdb->prepare( 'SELECT post_content FROM %i WHERE ID=%d', $wpdb->posts, $post_id ) );
 		if ( ! is_string( $current ) || $current !== $original ) {
@@ -1568,22 +1577,29 @@ endforeach; if ( empty( $history['rows'] ) ) :
 			wp_die( esc_html__( 'You are not allowed to do that.', 'urlsniff' ), 403 );
 		}
 		check_admin_referer( 'urlsniff_export' );
-		$output = fopen( 'php://output', 'w' );
-		$result = $this->export_csv_to(
-			$output,
-			static function () {
-				nocache_headers();
-				header( 'Content-Type: text/csv; charset=utf-8' );
-				header( 'Content-Disposition: attachment; filename=urlsniff-results-' . gmdate( 'Y-m-d' ) . '.csv' );
-			}
-		);
-		fclose( $output ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the php://output stream opened above; WP_Filesystem does not apply to HTTP output.
+		// The snapshot is built in a temporary stream under the scan lock and only sent once it is complete and the
+		// lock is confirmed to still be owned. A failure therefore never leaves a truncated download or an error page
+		// inside the CSV, and a slow download does not keep the scan lock.
+		$buffer = fopen( 'php://temp/maxmemory:4194304', 'w+' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Temporary stream holding the export until it is complete.
+		$result = $this->export_csv_to( $buffer );
 		if ( is_wp_error( $result ) ) {
+			fclose( $buffer ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the temporary stream opened above.
 			if ( 'urlsniff_scan_active' === $result->get_error_code() ) {
 				wp_die( esc_html__( 'CSV export is available after the current scan finishes.', 'urlsniff' ), '', array( 'response' => 409 ) );
 			}
-			wp_die( esc_html__( 'UrlSniff is busy with another operation. Please try the export again shortly.', 'urlsniff' ), '', array( 'response' => 409 ) );
+			if ( 'urlsniff_scan_busy' === $result->get_error_code() ) {
+				wp_die( esc_html__( 'UrlSniff is busy with another operation. Please try the export again shortly.', 'urlsniff' ), '', array( 'response' => 409 ) );
+			}
+			wp_die( esc_html( $result->get_error_message() ), '', array( 'response' => 500 ) );
 		}
+		nocache_headers();
+		header( 'Content-Type: text/csv; charset=utf-8' );
+		header( 'Content-Disposition: attachment; filename=urlsniff-results-' . gmdate( 'Y-m-d' ) . '.csv' );
+		$output = fopen( 'php://output', 'w' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- HTTP output stream for the download.
+		rewind( $buffer );
+		stream_copy_to_stream( $buffer, $output );
+		fclose( $output ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the php://output stream opened above; WP_Filesystem does not apply to HTTP output.
+		fclose( $buffer ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the temporary stream opened above.
 		exit;
 	}
 
@@ -1591,22 +1607,23 @@ endforeach; if ( empty( $history['rows'] ) ) :
 	 * Write the saved results of the current audit to a stream as one consistent snapshot.
 	 *
 	 * The scan lock is held for the whole export, so a replacement scan, a recheck or an edit cannot change the rows
-	 * between chunks (they report that UrlSniff is busy instead). The highest result ID is also fixed before the first
-	 * chunk and later chunks never read beyond it, so rows written by anything else cannot be mixed in.
+	 * between chunks (they report that UrlSniff is busy instead). The lock lease is renewed before every chunk, the
+	 * highest result ID is fixed before the first chunk and later chunks never read beyond it, and ownership of the
+	 * lock is confirmed again after the last chunk. If ownership is lost or a read fails, an error is returned and the
+	 * caller must discard what was written.
 	 *
-	 * @param resource      $output Writable stream.
-	 * @param callable|null $before_output Called once the export is allowed to run, before the first byte is written.
-	 * @return true|\WP_Error Error when a scan is running or the lock is busy; nothing is written then.
+	 * @param resource $output Writable stream.
+	 * @return true|\WP_Error Error when a scan is running, the lock is busy or lost, or a read failed.
 	 */
-	public function export_csv_to( $output, $before_output = null ) {
+	public function export_csv_to( $output ) {
 		return Scanner::instance()->when_idle(
-			function ( $lock ) use ( $output, $before_output ) {
+			function ( $lock ) use ( $output ) {
 				global $wpdb;
-				$max_id = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(id) FROM %i', Database::table_name() ) );
-				if ( is_callable( $before_output ) ) {
-					call_user_func( $before_output );
+				$max_id = $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(id) FROM %i', Database::table_name() ) );
+				if ( null === $max_id && '' !== $wpdb->last_error ) {
+					return new \WP_Error( 'urlsniff_csv_read_failed', __( 'The results could not be read, so the CSV export was not created.', 'urlsniff' ) );
 				}
-				return $this->write_csv( $output, $max_id, $lock );
+				return $this->write_csv( $output, (int) $max_id, $lock );
 			}
 		);
 	}
@@ -1621,14 +1638,15 @@ endforeach; if ( empty( $history['rows'] ) ) :
 	 */
 	private function write_csv( $output, $max_id, $lock ) {
 		global $wpdb;
+		$lost = new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'The CSV export stopped because it no longer owns the scan lock, so it was not created.', 'urlsniff' ) );
 		if ( ! Scanner::instance()->refresh_lock( $lock ) ) {
-			return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'The CSV export stopped because it no longer owns the scan lock.', 'urlsniff' ) );
+			return $lost;
 		}
 		fputcsv( $output, array( 'URL', 'Final URL', 'Content', 'Post ID', 'Type', 'HTTP status', 'Result', 'Error', 'Checked at (UTC)' ), ',', '"', '' );
 		$last_id = 0;
 		do {
 			if ( ! Scanner::instance()->refresh_lock( $lock ) ) {
-				return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'The CSV export stopped because it no longer owns the scan lock.', 'urlsniff' ) );
+				return $lost;
 			}
 			$rows = $wpdb->get_results(
 				$wpdb->prepare(
@@ -1640,11 +1658,16 @@ endforeach; if ( empty( $history['rows'] ) ) :
 				),
 				ARRAY_A
 			);
-			foreach ( (array) $rows as $row ) {
+			// wpdb::get_results() returns an empty array, not null, when the query fails, so the error state is checked too.
+			if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
+				// A failed read must never look like the end of the data: the export would be silently truncated.
+				return new \WP_Error( 'urlsniff_csv_read_failed', __( 'The results could not be read, so the CSV export was not created.', 'urlsniff' ) );
+			}
+			foreach ( $rows as $row ) {
 				$last_id = absint( $row['id'] );
 				fputcsv( $output, array_map( array( $this, 'csv_safe' ), array( $row['url'], $row['final_url'], $row['post_title'], $row['post_id'], $row['link_type'], $row['status_code'], $row['status'], $row['error'], $row['checked_at'] ) ), ',', '"', '' );
 			}
-			$row_count = count( (array) $rows );
+			$row_count = count( $rows );
 			/**
 			 * Fires after one chunk of rows has been written to the CSV export. Present so the automated tests can run
 			 * code (for example start a replacement scan) between chunks.
@@ -1653,7 +1676,8 @@ endforeach; if ( empty( $history['rows'] ) ) :
 			 */
 			do_action( 'urlsniff_csv_chunk_written', $last_id );
 		} while ( 500 === $row_count );
-		return true;
+		// The rows were read under the lock; confirm it was still ours after the last chunk, so the snapshot is complete.
+		return Database::lock_held( $lock ) ? true : $lost;
 	}
 	/**
 	 * Prevent spreadsheet formula execution in exported cells.

@@ -511,6 +511,37 @@ class UrlSniff_Review_Fixes_Test extends WP_Ajax_UnitTestCase {
 	}
 
 	/**
+	 * Repeated Location headers (returned as an array) are followed through the same guarded path, and an empty
+	 * Location is reported as a redirect error instead of a PHP error.
+	 *
+	 * @return void
+	 */
+	public function test_repeated_location_headers_are_handled() {
+		add_filter(
+			'pre_http_request',
+			function ( $preempt, $args, $url ) {
+				unset( $args );
+				if ( false !== strpos( $url, 'dup.example' ) ) {
+					return $this->response( 302, array( 'location' => array( 'http://landing.example/ok', 'http://other.example/ignored' ) ) );
+				}
+				if ( false !== strpos( $url, 'empty.example' ) ) {
+					return $this->response( 302, array( 'location' => array() ) );
+				}
+				return false === $preempt ? $this->response( 200 ) : $preempt;
+			},
+			10,
+			3
+		);
+		$result = Url_Checker::check( 'http://dup.example/start' );
+		$this->assertSame( 'ok', $result['status'] );
+		$this->assertSame( 'http://landing.example/ok', $result['final_url'] );
+		$this->assertSame( array( 'dup.example', 'landing.example' ), wp_list_pluck( $this->lookups, 'host' ), 'The followed hop was resolved and validated.' );
+
+		$empty = Url_Checker::check( 'http://empty.example/start' );
+		$this->assertSame( 'redirect_error', $empty['status'] );
+	}
+
+	/**
 	 * IP-literal and local-origin URLs are pinned to their validated address too.
 	 *
 	 * @return void

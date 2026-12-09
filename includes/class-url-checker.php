@@ -804,7 +804,12 @@ final class Url_Checker {
 			$code = (int) wp_remote_retrieve_response_code( $response );
 			if ( in_array( $code, array( 301, 302, 303, 307, 308 ), true ) ) {
 				$location = wp_remote_retrieve_header( $response, 'location' );
-				if ( ! $location || self::MAX_REDIRECTS === $hop ) {
+				if ( is_array( $location ) ) {
+					// Repeated Location headers come back as an array; follow the first one.
+					$location = reset( $location );
+				}
+				$location = is_string( $location ) ? trim( $location ) : '';
+				if ( '' === $location || self::MAX_REDIRECTS === $hop ) {
 					return array(
 						'code'      => $code,
 						'final_url' => $current,
