@@ -176,7 +176,7 @@ final class Admin {
 		$this->authorize();
 		$state = Scanner::instance()->start();
 		if ( is_wp_error( $state ) ) {
-			$status = in_array( $state->get_error_code(), array( 'urlsniff_scan_busy', 'urlsniff_scan_active' ), true ) ? 409 : ( 'urlsniff_dom_missing' === $state->get_error_code() ? 503 : 500 );
+			$status = in_array( $state->get_error_code(), array( 'urlsniff_scan_busy', 'urlsniff_scan_active' ), true ) ? 409 : ( in_array( $state->get_error_code(), array( 'urlsniff_dom_missing', 'urlsniff_worker_time_short' ), true ) ? 503 : 500 );
 			wp_send_json_error(
 				array(
 					'message' => $state->get_error_message(),
@@ -196,6 +196,7 @@ final class Admin {
 	 */
 	public function progress() {
 		$this->authorize();
+		Scanner::instance()->reconcile();
 		$state = Scanner::instance()->get_progress();
 		if ( $this->is_history_view() ) {
 			$history = $this->get_history_snapshot();
@@ -303,47 +304,10 @@ final class Admin {
 				'url' => $url,
 			);
 		}
+		// All selected replacements are matched against the same original content of each post and applied in one update per post.
 		$results = Scanner::instance()->when_idle(
 			function () use ( $validated ) {
-				$results = array();
-				foreach ( $validated as $fix ) {
-					$row = $this->get_result( $fix['id'] );
-					if ( ! $row || 'broken' !== $row->status || 'link' !== $row->link_type || ! current_user_can( 'edit_post', $row->post_id ) ) {
-						$results[] = array(
-							'id'      => $fix['id'],
-							'url'     => $fix['url'],
-							'success' => false,
-							'message' => __( 'The link changed or is no longer editable.', 'urlsniff' ),
-						);
-						continue;
-					}
-					$updated = $this->update_content_url( $row, $fix['url'], false );
-					if ( is_wp_error( $updated ) ) {
-						$results[] = array(
-							'id'      => $fix['id'],
-							'url'     => $fix['url'],
-							'success' => false,
-							'message' => $updated->get_error_message(),
-						);
-						continue;
-					}
-					if ( ! $this->delete_row( $row->id ) ) {
-						$results[] = array(
-							'id'      => $fix['id'],
-							'url'     => $fix['url'],
-							'success' => false,
-							'message' => __( 'The content was updated, but its old result could not be removed.', 'urlsniff' ),
-						);
-						continue;
-					}
-					$results[] = array(
-						'id'      => $fix['id'],
-						'url'     => $fix['url'],
-						'success' => true,
-						'message' => __( 'Replacement applied. It will be checked on the next scan.', 'urlsniff' ),
-					);
-				}
-				return $results;
+				return $this->apply_bulk_fixes( $validated );
 			}
 		);
 		if ( is_wp_error( $results ) ) {
@@ -363,6 +327,200 @@ final class Admin {
 		wp_send_json_success( $state );
 	}
 
+	/**
+	 * Build one entry of the bulk-fix response.
+	 *
+	 * @param array  $fix Validated fix (id and url).
+	 * @param bool   $success Whether the replacement was applied.
+	 * @param string $message Message for the administrator.
+	 * @return array
+	 */
+	private function fix_result( $fix, $success, $message ) {
+		return array(
+			'id'      => $fix['id'],
+			'url'     => $fix['url'],
+			'success' => $success,
+			'message' => $message,
+		);
+	}
+	/**
+	 * Apply reviewed link replacements, one content update per post.
+	 *
+	 * Every replacement of a post is matched against the same original content, so a chain such as A to B and B to C
+	 * changes the original A into B and the original B into C, whatever the selection order. Caller holds the scan lock.
+	 *
+	 * @param array $fixes Validated fixes in selection order (id and url).
+	 * @return array One result per fix, in selection order.
+	 */
+	private function apply_bulk_fixes( $fixes ) {
+		$results = array();
+		$by_post = array();
+		foreach ( $fixes as $index => $fix ) {
+			$row = $this->get_result( $fix['id'] );
+			if ( ! $row || 'broken' !== $row->status || 'link' !== $row->link_type || ! current_user_can( 'edit_post', $row->post_id ) ) {
+				$results[ $index ] = $this->fix_result( $fix, false, __( 'The link changed or is no longer editable.', 'urlsniff' ) );
+				continue;
+			}
+			$by_post[ (int) $row->post_id ][ $index ] = array(
+				'fix' => $fix,
+				'row' => $row,
+			);
+		}
+		foreach ( $by_post as $post_id => $entries ) {
+			foreach ( $this->apply_post_replacements( $post_id, $entries ) as $index => $outcome ) {
+				$results[ $index ] = $outcome;
+			}
+		}
+		ksort( $results );
+		return array_values( $results );
+	}
+	/**
+	 * Apply all valid replacements for one post in a single update.
+	 *
+	 * Nothing is written when the content changed after it was read, and a result row is removed only for a
+	 * replacement that was written. A replacement that cannot be matched, is outdated, or targets a link that another
+	 * selected replacement also targets is reported as failed while the others still apply.
+	 *
+	 * @param int   $post_id Post identifier.
+	 * @param array $entries Entries keyed by selection index: fix (id, url) and row (saved result).
+	 * @return array Result entries keyed by selection index.
+	 */
+	private function apply_post_replacements( $post_id, $entries ) {
+		$outcomes = array();
+		$post     = get_post( $post_id );
+
+		$fail = function ( $index, $message ) use ( &$outcomes, $entries ) {
+			$outcomes[ $index ] = $this->fix_result( $entries[ $index ]['fix'], false, $message );
+		};
+
+		if ( ! $post || ! current_user_can( 'edit_post', $post->ID ) || ! class_exists( '\WP_HTML_Tag_Processor' ) ) {
+			foreach ( array_keys( $entries ) as $index ) {
+				$fail( $index, __( 'This WordPress version cannot safely edit this content.', 'urlsniff' ) );
+			}
+			return $outcomes;
+		}
+		$original = (string) $post->post_content;
+		$base     = esc_url_raw( Scanner::reference_base( $post ), array( 'http', 'https' ) );
+		$pending  = array();
+		foreach ( $entries as $index => $entry ) {
+			$stored = (string) ( $entry['row']->base_url ?? '' );
+			if ( '' !== $stored && $base !== $stored ) {
+				// The post moved since the scan, so its relative links may now point elsewhere.
+				$fail( $index, __( 'The address of this post has changed since the scan, so its relative links may now point somewhere else. Nothing was changed. Start a new scan, then edit the link from the new result.', 'urlsniff' ) );
+				continue;
+			}
+			// Results without a stored address (saved by UrlSniff 1.1.1 or earlier) keep the legacy safeguard.
+			$pending[ $index ] = '' === $stored;
+		}
+		// Pass 1: find which element each replacement targets, in the original content, without changing it.
+		$claims    = array();
+		$matched   = array();
+		$processor = new \WP_HTML_Tag_Processor( $original );
+		$element   = 0;
+		while ( $processor->next_tag() ) {
+			$tag   = strtolower( (string) $processor->get_tag() );
+			$value = $processor->get_attribute( 'href' );
+			if ( 'a' === $tag && is_string( $value ) ) {
+				foreach ( $pending as $index => $legacy ) {
+					if ( $this->row_matches_element( $entries[ $index ]['row'], $tag, $value, $base, $legacy ) ) {
+						$claims[ $element ][] = $index;
+						$matched[ $index ]    = true;
+					}
+				}
+			}
+			++$element;
+		}
+		foreach ( $claims as $claimants ) {
+			if ( count( $claimants ) > 1 ) {
+				foreach ( $claimants as $index ) {
+					unset( $pending[ $index ] );
+					$fail( $index, __( 'Another selected replacement targets the same link, so this one was not applied.', 'urlsniff' ) );
+				}
+			}
+		}
+		foreach ( $pending as $index => $legacy ) {
+			if ( empty( $matched[ $index ] ) ) {
+				unset( $pending[ $index ] );
+				if ( $legacy ) {
+					$fail( $index, __( 'This result was saved by an earlier UrlSniff version, which resolved relative links against the site address instead of the post address. Start a new scan, then edit the link from the new result.', 'urlsniff' ) );
+				} else {
+					$fail( $index, __( 'The matching link could not be found in the current content.', 'urlsniff' ) );
+				}
+			}
+		}
+		if ( empty( $pending ) ) {
+			return $outcomes;
+		}
+		// Pass 2: set every replacement on the same original content.
+		$processor = new \WP_HTML_Tag_Processor( $original );
+		$element   = 0;
+		while ( $processor->next_tag() ) {
+			$claimants = array_values( array_intersect( $claims[ $element ] ?? array(), array_keys( $pending ) ) );
+			if ( 1 === count( $claimants ) ) {
+				$processor->set_attribute( 'href', $entries[ $claimants[0] ]['fix']['url'] );
+			}
+			++$element;
+		}
+		/**
+		 * Fires after a post's bulk replacements were prepared and before the stored content is compared with the
+		 * content they were prepared from. Present so the automated tests can change the post at this exact point.
+		 *
+		 * @param int $post_id Post identifier.
+		 */
+		do_action( 'urlsniff_bulk_before_write', $post_id );
+		global $wpdb;
+		$current = $wpdb->get_var( $wpdb->prepare( 'SELECT post_content FROM %i WHERE ID=%d', $wpdb->posts, $post_id ) );
+		if ( ! is_string( $current ) || $current !== $original ) {
+			foreach ( array_keys( $pending ) as $index ) {
+				$fail( $index, __( 'The content of this post changed while the replacements were being prepared, so nothing was changed. Start a new scan and review the links again.', 'urlsniff' ) );
+			}
+			return $outcomes;
+		}
+		$updated = wp_update_post(
+			wp_slash(
+				array(
+					'ID'           => $post_id,
+					'post_content' => $processor->get_updated_html(),
+				)
+			),
+			true
+		);
+		if ( is_wp_error( $updated ) || ! $updated ) {
+			foreach ( array_keys( $pending ) as $index ) {
+				$fail( $index, is_wp_error( $updated ) ? $updated->get_error_message() : __( 'The content update did not succeed.', 'urlsniff' ) );
+			}
+			return $outcomes;
+		}
+		foreach ( array_keys( $pending ) as $index ) {
+			if ( ! $this->delete_row( $entries[ $index ]['row']->id ) ) {
+				$fail( $index, __( 'The content was updated, but its old result could not be removed.', 'urlsniff' ) );
+				continue;
+			}
+			$outcomes[ $index ] = $this->fix_result( $entries[ $index ]['fix'], true, __( 'Replacement applied. It will be checked on the next scan.', 'urlsniff' ) );
+		}
+		return $outcomes;
+	}
+	/**
+	 * Whether an element is the reference a saved result came from.
+	 *
+	 * @param object $row Saved result row.
+	 * @param string $tag Lower-case tag name.
+	 * @param mixed  $value Raw href or src value.
+	 * @param string $base Address of the post, against which relative references are resolved.
+	 * @param bool   $legacy Whether the row was saved without a post address (UrlSniff 1.1.1 or earlier).
+	 * @return bool
+	 */
+	private function row_matches_element( $row, $tag, $value, $base, $legacy ) {
+		if ( ( 'image' === $row->link_type && 'img' !== $tag ) || ( 'link' === $row->link_type && 'a' !== $tag ) ) {
+			return false;
+		}
+		if ( ! is_string( $value ) || ! Scanner::is_checkable_reference( $value ) || Scanner::resolve_url( trim( $value ), $base ) !== $row->url ) {
+			return false;
+		}
+		// A legacy row may only match a reference whose resolution does not depend on the post's address, and only when
+		// the old and the new resolution agree.
+		return ! $legacy || ( Scanner::is_base_independent_reference( $value ) && Scanner::absolute_url( trim( $value ) ) === $row->url );
+	}
 	/**
 	 * Format the finish time of the latest scan in the site's date format.
 	 *
@@ -698,14 +856,7 @@ final class Admin {
 		$legacy = '' === $stored;
 		while ( $processor->next_tag() ) {
 			$tag = strtolower( (string) $processor->get_tag() );
-			if ( ( 'image' === $row->link_type && 'img' !== $tag ) || ( 'link' === $row->link_type && 'a' !== $tag ) ) {
-				continue;
-			}
-			$value = $processor->get_attribute( $attribute );
-			if ( ! is_string( $value ) || ! Scanner::is_checkable_reference( $value ) || Scanner::resolve_url( trim( $value ), $base ) !== $row->url ) {
-				continue;
-			}
-			if ( $legacy && ( ! Scanner::is_base_independent_reference( $value ) || Scanner::absolute_url( trim( $value ) ) !== $row->url ) ) {
+			if ( ! $this->row_matches_element( $row, $tag, $processor->get_attribute( $attribute ), $base, $legacy ) ) {
 				continue;
 			}
 			if ( $unlink ) {
@@ -822,9 +973,10 @@ final class Admin {
 			)
 		);
 		$all_results_total = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i', $table ) );
-		$progress          = Scanner::instance()->get_progress();
-		$show_progress     = $progress['active'];
-		$stats             = Database::get_result_stats();
+		Scanner::instance()->reconcile();
+		$progress      = Scanner::instance()->get_progress();
+		$show_progress = $progress['active'];
+		$stats         = Database::get_result_stats();
 
 		$schedule_error = sanitize_text_field( get_option( 'urlsniff_schedule_error', '' ) );
 		$result_counts  = array_fill_keys( array( 'ok', 'broken', 'error', 'blocked', 'redirect_error' ), 0 );
@@ -1167,6 +1319,7 @@ else :
 		if ( ! current_user_can( 'manage_options' ) ) {
 			return;
 		}
+		Scanner::instance()->reconcile();
 		$progress      = Scanner::instance()->get_progress();
 		$show_progress = $progress['active'];
 		$history       = $this->get_history_snapshot();
@@ -1406,7 +1559,7 @@ endforeach; if ( empty( $history['rows'] ) ) :
 		return array_values( array_unique( $ids ) );
 	}
 	/**
-	 * Stream the latest saved results as a CSV download.
+	 * Stream the saved results of the current audit as a CSV download.
 	 *
 	 * @return void
 	 */
@@ -1415,36 +1568,75 @@ endforeach; if ( empty( $history['rows'] ) ) :
 			wp_die( esc_html__( 'You are not allowed to do that.', 'urlsniff' ), 403 );
 		}
 		check_admin_referer( 'urlsniff_export' );
-		if ( Scanner::instance()->get_progress()['active'] ) {
-			wp_die( esc_html__( 'CSV export is available after the current scan finishes.', 'urlsniff' ), '', array( 'response' => 409 ) );
-		}
-		global $wpdb;
-		nocache_headers();
-		header( 'Content-Type: text/csv; charset=utf-8' );
-		header( 'Content-Disposition: attachment; filename=urlsniff-results-' . gmdate( 'Y-m-d' ) . '.csv' );
 		$output = fopen( 'php://output', 'w' );
-		$this->write_csv( $output );
+		$result = $this->export_csv_to(
+			$output,
+			static function () {
+				nocache_headers();
+				header( 'Content-Type: text/csv; charset=utf-8' );
+				header( 'Content-Disposition: attachment; filename=urlsniff-results-' . gmdate( 'Y-m-d' ) . '.csv' );
+			}
+		);
 		fclose( $output ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the php://output stream opened above; WP_Filesystem does not apply to HTTP output.
+		if ( is_wp_error( $result ) ) {
+			if ( 'urlsniff_scan_active' === $result->get_error_code() ) {
+				wp_die( esc_html__( 'CSV export is available after the current scan finishes.', 'urlsniff' ), '', array( 'response' => 409 ) );
+			}
+			wp_die( esc_html__( 'UrlSniff is busy with another operation. Please try the export again shortly.', 'urlsniff' ), '', array( 'response' => 409 ) );
+		}
 		exit;
 	}
 
 	/**
-	 * Write the current result set as CSV to a stream, in bounded batches.
+	 * Write the saved results of the current audit to a stream as one consistent snapshot.
+	 *
+	 * The scan lock is held for the whole export, so a replacement scan, a recheck or an edit cannot change the rows
+	 * between chunks (they report that UrlSniff is busy instead). The highest result ID is also fixed before the first
+	 * chunk and later chunks never read beyond it, so rows written by anything else cannot be mixed in.
+	 *
+	 * @param resource      $output Writable stream.
+	 * @param callable|null $before_output Called once the export is allowed to run, before the first byte is written.
+	 * @return true|\WP_Error Error when a scan is running or the lock is busy; nothing is written then.
+	 */
+	public function export_csv_to( $output, $before_output = null ) {
+		return Scanner::instance()->when_idle(
+			function ( $lock ) use ( $output, $before_output ) {
+				global $wpdb;
+				$max_id = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(id) FROM %i', Database::table_name() ) );
+				if ( is_callable( $before_output ) ) {
+					call_user_func( $before_output );
+				}
+				return $this->write_csv( $output, $max_id, $lock );
+			}
+		);
+	}
+
+	/**
+	 * Write the result rows up to a fixed result ID as CSV, in bounded batches.
 	 *
 	 * @param resource $output Writable stream.
-	 * @return void
+	 * @param int|null $max_id Highest result ID that belongs to the snapshot, or null for no upper bound.
+	 * @param string   $lock Lock value held by the export.
+	 * @return true|\WP_Error
 	 */
-	private function write_csv( $output ) {
+	private function write_csv( $output, $max_id, $lock ) {
 		global $wpdb;
+		if ( ! Scanner::instance()->refresh_lock( $lock ) ) {
+			return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'The CSV export stopped because it no longer owns the scan lock.', 'urlsniff' ) );
+		}
 		fputcsv( $output, array( 'URL', 'Final URL', 'Content', 'Post ID', 'Type', 'HTTP status', 'Result', 'Error', 'Checked at (UTC)' ), ',', '"', '' );
 		$last_id = 0;
 		do {
+			if ( ! Scanner::instance()->refresh_lock( $lock ) ) {
+				return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'The CSV export stopped because it no longer owns the scan lock.', 'urlsniff' ) );
+			}
 			$rows = $wpdb->get_results(
 				$wpdb->prepare(
-					'SELECT r.*,p.post_title FROM %i r LEFT JOIN %i p ON p.ID=r.post_id WHERE r.id>%d ORDER BY r.id ASC LIMIT 500',
+					'SELECT r.*,p.post_title FROM %i r LEFT JOIN %i p ON p.ID=r.post_id WHERE r.id>%d AND r.id<=%d ORDER BY r.id ASC LIMIT 500',
 					Database::table_name(),
 					$wpdb->posts,
-					$last_id
+					$last_id,
+					null === $max_id ? PHP_INT_MAX : absint( $max_id )
 				),
 				ARRAY_A
 			);
@@ -1453,7 +1645,15 @@ endforeach; if ( empty( $history['rows'] ) ) :
 				fputcsv( $output, array_map( array( $this, 'csv_safe' ), array( $row['url'], $row['final_url'], $row['post_title'], $row['post_id'], $row['link_type'], $row['status_code'], $row['status'], $row['error'], $row['checked_at'] ) ), ',', '"', '' );
 			}
 			$row_count = count( (array) $rows );
+			/**
+			 * Fires after one chunk of rows has been written to the CSV export. Present so the automated tests can run
+			 * code (for example start a replacement scan) between chunks.
+			 *
+			 * @param int $last_id Highest result ID written so far.
+			 */
+			do_action( 'urlsniff_csv_chunk_written', $last_id );
 		} while ( 500 === $row_count );
+		return true;
 	}
 	/**
 	 * Prevent spreadsheet formula execution in exported cells.

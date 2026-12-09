@@ -1,6 +1,8 @@
 # UrlSniff User Guide
 
-UrlSniff 1.2.0 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.2.0.
+UrlSniff 1.2.1 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.2.1.
+
+**What UrlSniff keeps.** UrlSniff keeps one detailed audit, the current audit: the results of the most recent scan, with their row actions, bulk fixes and CSV export. It does not keep earlier detailed results; starting a new scan replaces them. What it keeps from earlier scans is a summary (status, dates, post and result counts, broken and error counts) on the Scan History page.
 
 ## Requirements
 
@@ -49,13 +51,17 @@ A **Blocked** result caused by a missing requirement means no request was sent t
 
 Editing after a post moves: each result remembers the post address its relative links were resolved against. If the post's permalink has changed since the scan (for example it was moved under another parent or its slug changed), **Edit URL**, **Unlink** and bulk fixes refuse to change anything and ask you to run a new scan, so no other link is edited by mistake.
 
+## What is in the ZIP file
+
+The release ZIP (`urlsniff-1.2.1.zip`) contains a single `urlsniff` folder with the plugin: `urlsniff.php`, `uninstall.php`, the `includes` and `assets` folders, `readme.txt`, this `USER-GUIDE.md`, `CHANGELOG.md` and the `LICENSE`. It contains no development files, test files or third-party libraries, so it can be uploaded to WordPress as it is.
+
 ## Install and activate UrlSniff
 
 1. Sign in to your WordPress dashboard with an Administrator account.
 2. Open **Plugins → Add New Plugin** (the menu may be labelled **Add New**).
 3. Select **Upload Plugin**, choose the UrlSniff ZIP file, and select **Install Now**.
 4. When installation finishes, select **Activate Plugin**.
-5. Open **UrlSniff** in the dashboard menu.
+5. Open **UrlSniff** in the dashboard menu, then follow **Run your first scan** below: select **Start scan** and wait for the status to show **Completed**.
 
 Activation creates UrlSniff's database tables and default settings. Deactivating the plugin keeps its saved results and settings, but stops scheduled tasks. If a scan is in progress when you deactivate it, that scan is recorded as interrupted. When the plugin is active again, its configured automatic schedule can be restored.
 
@@ -67,9 +73,9 @@ Activation creates UrlSniff's database tables and default settings. Deactivating
 4. The dashboard shows **Preparing** and then **Scanning**, with completed and total content items. Results and counts update while work proceeds.
 5. Wait for the status to show **Completed**. You can leave the page; the scan continues through WordPress scheduled tasks.
 
-If there are no existing result rows, UrlSniff starts without asking for confirmation. A new scan replaces the previous current results; scan-history summaries are kept separately.
+If there are no existing result rows, UrlSniff starts without asking for confirmation. A new scan replaces the detailed results of the previous audit; scan-history summaries are kept separately.
 
-Your previous results are replaced only once the new scan has actually been scheduled. If the scan cannot start (for example because PHP DOM is missing or WordPress cannot schedule the background task), UrlSniff shows the reason and keeps the previous results on the dashboard and in CSV export.
+Your previous results are replaced only once the new scan can actually run. UrlSniff first checks the requirements for background work (PHP DOM and a PHP `max_execution_time` of at least 10 seconds, or unlimited) and then schedules the first background batch. If the scan cannot start (for example because PHP DOM is missing, the execution limit is too short, or WordPress cannot schedule the background task), UrlSniff shows the reason and keeps the previous results on the dashboard and in CSV export. This applies to manual scans and to automatic scans alike (an automatic scan shows its reason as a notice on the dashboard). After the host raises the limit, start the scan again and it runs normally.
 
 ### What a scan checks
 
@@ -108,7 +114,21 @@ On a desktop, right-click a result row to open its actions. You can also focus a
 
 These actions are unavailable while a scan is active. Editing actions also require permission to edit the associated post.
 
-Results saved by UrlSniff 1.1.1 or earlier resolved relative links against the site's home address. For those older results, **Edit URL**, **Unlink** and bulk fixes change a relative link only when both the old and the new resolution agree; otherwise UrlSniff asks you to run a new scan first and leaves the content unchanged. Absolute links are not affected.
+#### Results saved by UrlSniff 1.1.1 or earlier
+
+Those results resolved relative links against the site's home address instead of the post's address, and they did not store the post address. UrlSniff keeps them and marks them as legacy results. For a legacy result, **Edit URL**, **Unlink** and bulk fixes change only a reference whose meaning does not depend on the post's address, and only when the old and the new resolution agree:
+
+| Reference in the content | Example | Repair from a legacy result |
+| --- | --- | --- |
+| Absolute | `https://example.com/page` | Allowed. |
+| Scheme-relative | `//example.com/page` | Allowed only when it resolves to the saved URL against the current post permalink; a different scheme requires a fresh scan. |
+| Root-relative | `/page` | Allowed only when it resolves to the saved URL against the current post permalink; a different scheme, host or port requires a fresh scan. |
+| Path-relative | `page`, `../page` | Not allowed. It needs a fresh scan, even when the old and new resolutions happen to agree (for example a post whose address is at the site root). |
+| Query-only | `?page=2` | Not allowed. It needs a fresh scan. |
+
+The site home address and a post's permalink can use different schemes, hosts or ports, so scheme-relative and root-relative references are not always eligible.
+
+When a legacy result has no eligible reference, UrlSniff leaves the content unchanged, keeps the result and asks you to run a new scan; the new result stores the post address and can then be repaired like any other. Results from a scan run with UrlSniff 1.2.0 or newer are not legacy results.
 
 ### Review several replacements
 
@@ -120,6 +140,8 @@ For eligible broken links, you can enter a replacement URL in the table and sele
 4. Select **Apply reviewed fixes** to update the matching links in their content.
 
 UrlSniff does not guess replacement URLs or apply them without confirmation. Bulk fixes apply to links, not image results. The new URLs are not checked until a later scan.
+
+All replacements selected for one post are matched against the post's original content and written in a single update. If you replace A with B and B with C, the original A becomes B and the original B becomes C, whatever order you selected them in. If the post was edited while the replacements were being prepared, no selected replacement for that post is applied. If two selected replacements target the same link, those conflicting replacements fail, but other non-conflicting replacements for that post can still apply. A result is removed only when its replacement was applied; the other results stay, and the dialog lists each outcome.
 
 ## Recheck a URL
 
@@ -136,7 +158,9 @@ Rechecks use the WordPress server to request the URL and do not change the post 
 2. Select **Export CSV** above the results.
 3. Open the downloaded `urlsniff-results-YYYY-MM-DD.csv` file in a spreadsheet application.
 
-The export contains the current result set, not just the visible page or filtered rows. Its columns are URL, final URL, content title, post ID, type, HTTP status, result, error, and checked-at time in UTC. Export is unavailable during an active scan; results from an interrupted scan may still be available to export.
+The export contains the current audit (the whole current result set), not just the visible page or filtered rows, and it does not include earlier scans: UrlSniff keeps no earlier detailed results. Its columns are URL, final URL, content title, post ID, type, HTTP status, result, error, and checked-at time in UTC. Export is unavailable during an active scan; results from an interrupted scan may still be available to export.
+
+The export is one consistent snapshot of that audit. Rows are read in bounded chunks of 500 while UrlSniff holds its scan lock, so a new scan cannot start (it reports that UrlSniff is busy) and cannot mix its rows into a download that is in progress. Start the new scan after the download has finished.
 
 ## Dashboard statistics
 
@@ -144,7 +168,7 @@ The dashboard shows three cards for the latest scan: **Total Results**, **Broken
 
 ## Scan history
 
-Open **UrlSniff → Scan History** (its own page) to see scan history. It stores summary counts for completed and interrupted scans. It includes the finish time, status, completed/total content items, result count, broken count, change from the next older summary when available, and error count. Historical URLs and result rows are not stored in history.
+Open **UrlSniff → Scan History** (its own page) to see scan history. It stores a summary for each completed or interrupted scan, with counts only. It includes the finish time, status, completed/total content items, result count, broken count, change from the next older summary when available, and error count. Historical URLs and detailed result rows are not stored in history, so the details of an earlier scan cannot be shown or exported later; only the current audit has them. Each summary counts only the results of its own scan.
 
 1. The newest summaries appear first.
 2. Select **Load older scans** to view more summaries. History is kept without a fixed retention limit and loaded in pages.
@@ -206,11 +230,11 @@ Confirm that the content is in a public post type and has Published or Private s
 
 ### CSV export is unavailable
 
-Wait until the current scan completes or is interrupted, then select **Export CSV** again. The export is intentionally disabled while a scan is active.
+Wait until the current scan completes or is interrupted, then select **Export CSV** again. The export is intentionally disabled while a scan is active. If the page says UrlSniff is busy with another operation, another export or a recheck is running; try again shortly.
 
 ## Data retention and uninstalling
 
-Deactivation retains UrlSniff settings, results, and history. Starting a new scan replaces current results. **Clear History** removes summaries only.
+Deactivation retains UrlSniff settings, results, and history. Starting a new scan replaces the detailed results of the current audit; earlier detailed results are not kept. **Clear History** removes summaries only.
 
 To remove all UrlSniff data, deactivate and uninstall the plugin from **Plugins**. Uninstall deletes UrlSniff's result and history tables, settings, scan state, and scheduled tasks. Do not uninstall if you want to keep this data.
 

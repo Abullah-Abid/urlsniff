@@ -165,17 +165,24 @@ final class Database {
 	/**
 	 * Save a completed or interrupted scan summary.
 	 *
+	 * The counts cover only the results of the summarised scan: rows whose scan_id equals the state's scan ID. Rows
+	 * written by earlier versions, or before a scan ID was recorded, have an empty scan_id. Pass $include_legacy as
+	 * true only when the state is the scan that currently owns the results table (the stored scan state), so those
+	 * unlabeled rows are attributed to it; they are never attributed to any other scan.
+	 *
 	 * @param array $state Scan state to persist.
+	 * @param bool  $include_legacy Whether rows with an empty scan_id (saved before scan IDs were recorded) belong to this scan.
 	 * @return true|\WP_Error
 	 */
-	public static function save_scan_history( $state ) {
+	public static function save_scan_history( $state, $include_legacy = false ) {
 		global $wpdb;
 		if ( empty( $state['scan_id'] ) ) {
 			return new \WP_Error( 'urlsniff_history_invalid', __( 'The scan history record is missing its scan ID.', 'urlsniff' ) );
 		}
-		$table = self::table_name();
-		$rows  = $wpdb->get_results(
-			$wpdb->prepare( 'SELECT status,COUNT(*) AS item_count FROM %i GROUP BY status', $table ),
+		$table   = self::table_name();
+		$scan_id = substr( sanitize_text_field( (string) $state['scan_id'] ), 0, 36 );
+		$rows    = $wpdb->get_results(
+			$wpdb->prepare( 'SELECT status,COUNT(*) AS item_count FROM %i WHERE scan_id=%s OR scan_id=%s GROUP BY status', $table, $scan_id, $include_legacy ? '' : $scan_id ),
 			ARRAY_A
 		);
 		if ( null === $rows ) {

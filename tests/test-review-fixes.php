@@ -826,13 +826,12 @@ class UrlSniff_Review_Fixes_Test extends WP_Ajax_UnitTestCase {
 		$this->assertSame( 'completed', $dashboard['data']['status'] );
 		$this->assertSame( array( 'https://old.example/missing' ), wp_list_pluck( $dashboard['data']['snapshot']['rows'], 'url' ) );
 
-		$csv    = fopen( 'php://memory', 'w+' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- In-memory stream for the CSV writer.
-		$method = new ReflectionMethod( Admin::class, 'write_csv' );
-		$method->setAccessible( true );
-		$method->invoke( Admin::instance(), $csv );
+		$csv      = fopen( 'php://memory', 'w+' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- In-memory stream for the CSV writer.
+		$exported = Admin::instance()->export_csv_to( $csv );
 		rewind( $csv );
 		$export = stream_get_contents( $csv );
 		fclose( $csv ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		$this->assertTrue( $exported );
 		$this->assertStringContainsString( 'https://old.example/missing', $export );
 	}
 

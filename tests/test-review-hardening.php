@@ -634,7 +634,7 @@ class UrlSniff_Review_Hardening_Test extends WP_Ajax_UnitTestCase {
 		$previous = $this->seed_previous_audit();
 		$table    = Database::table_name();
 		$break    = static function ( $query ) use ( $table ) {
-			if ( preg_match( '/^\s*DELETE\s+FROM\s+`?' . preg_quote( $table, '/' ) . '`?\s*$/i', $query ) ) {
+			if ( preg_match( '/^\s*DELETE\s+(?:\w+\s+)?FROM\s+`?' . preg_quote( $table, '/' ) . '`?(?:\s|$)/i', $query ) ) {
 				return 'SELECT * FROM urlsniff_forced_failure_missing_table';
 			}
 			return $query;

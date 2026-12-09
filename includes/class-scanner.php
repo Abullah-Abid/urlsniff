@@ -68,6 +68,12 @@ final class Scanner {
 	const MAX_IDLE_BATCHES = 3;
 
 	/**
+	 * Name of the action fired after an unlocked progress request has read the scan state and before it takes
+	 * ownership to reconcile it. Used by the automated tests to pause a request at exactly that point.
+	 */
+	const RECONCILE_READ_ACTION = 'urlsniff_progress_state_read';
+
+	/**
 	 * Get the scanner singleton.
 	 *
 	 * @return self
@@ -232,9 +238,16 @@ final class Scanner {
 			if ( ! self::dom_available() ) {
 				return new \WP_Error( 'urlsniff_dom_missing', self::dom_message() . ' ' . __( 'No scan was started and your existing results were kept.', 'urlsniff' ) );
 			}
+			// Worker prerequisites are checked before anything is replaced: with too little execution time no batch
+			// could ever check a URL, so a scan started now would only erase the previous audit.
+			$time_limit = self::short_time_limit();
+			if ( $time_limit ) {
+				return new \WP_Error( 'urlsniff_worker_time_short', self::time_limit_message( $time_limit ) . ' ' . __( 'No scan was started and your existing results were kept.', 'urlsniff' ) );
+			}
+			self::flush_state_cache();
 			$previous = get_option( self::STATE_OPTION, array() );
 			if ( ! empty( $previous['active'] ) ) {
-				$this->get_progress();
+				$this->reconcile_locked( $lock );
 				$previous = get_option( self::STATE_OPTION, array() );
 				if ( ! empty( $previous['active'] ) && ! $replace_active ) {
 					return new \WP_Error( 'urlsniff_scan_active', __( 'The scheduled scan was skipped because another scan is still running.', 'urlsniff' ) );
@@ -273,11 +286,12 @@ final class Scanner {
 					);
 				}
 			}
-			$committed = $this->commit_new_scan( $previous, $scan_id, $total, $post_types );
+			$committed = $this->commit_new_scan( $previous, $scan_id, $total, $post_types, $lock );
 			if ( is_wp_error( $committed ) ) {
 				wp_clear_scheduled_hook( self::BATCH_HOOK, array( $scan_id ) );
 				return $committed;
 			}
+			self::flush_state_cache();
 			return $this->get_progress();
 		} finally {
 			$this->release_lock( $lock );
@@ -294,10 +308,14 @@ final class Scanner {
 	 * @param string $scan_id New scan identifier.
 	 * @param int    $total Number of content items to scan.
 	 * @param array  $post_types Post types included in the scan.
+	 * @param string $lock Lock value held by this request.
 	 * @return true|\WP_Error
 	 */
-	private function commit_new_scan( $previous, $scan_id, $total, $post_types ) {
+	private function commit_new_scan( $previous, $scan_id, $total, $post_types, $lock ) {
 		global $wpdb;
+		if ( ! Database::lock_held( $lock ) ) {
+			return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'This request no longer owns the scan lock, so the new scan was not started.', 'urlsniff' ) );
+		}
 		$previous = is_array( $previous ) ? $previous : array();
 		if ( ! empty( $previous['scan_id'] ) ) {
 			if ( ! empty( $previous['active'] ) ) {
@@ -308,9 +326,13 @@ final class Scanner {
 			}
 			// The summary is taken from the current results table, so it must be saved before the table is cleared.
 			if ( in_array( $previous['status'] ?? '', array( 'completed', 'interrupted' ), true ) && empty( $previous['history_recorded'] ) ) {
-				$saved = Database::save_scan_history( $previous );
+				// The previous state owns the table being summarised, so its unlabeled legacy rows are counted with it.
+				$saved = Database::save_scan_history( $previous, true );
 				if ( is_wp_error( $saved ) ) {
 					return new \WP_Error( 'urlsniff_history_save_failed', $saved->get_error_message() );
+				}
+				if ( ! Database::lock_held( $lock ) ) {
+					return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'This request no longer owns the scan lock, so the new scan was not started.', 'urlsniff' ) );
 				}
 			}
 		}
@@ -333,18 +355,39 @@ final class Scanner {
 		// Write the new state first and confirm it by reading it back from the database. If it cannot be saved,
 		// nothing else has changed yet: the previous results and state are still in place.
 		$original = get_option( self::STATE_OPTION, null );
-		update_option( self::STATE_OPTION, $state, false );
-		if ( ! $this->state_is( $state ) ) {
+		if ( ! $this->write_state( $state, $lock ) ) {
 			return new \WP_Error( 'urlsniff_state_save_failed', __( 'The new scan could not be saved, so it was not started. Your previous results were kept.', 'urlsniff' ) );
 		}
-		if ( false === $wpdb->query( $wpdb->prepare( 'DELETE FROM %i', Database::table_name() ) ) ) {
+		$cleared = $wpdb->query(
+			$wpdb->prepare(
+				'DELETE r FROM %i AS r INNER JOIN %i AS l ON l.option_name=%s AND l.option_value LIKE %s',
+				Database::table_name(),
+				$wpdb->options,
+				self::LOCK_OPTION,
+				$wpdb->esc_like( Database::lock_token( $lock ) ) . '|%'
+			)
+		);
+		if ( false === $cleared ) {
 			// Put the previous state back so the previous audit is shown exactly as before.
 			if ( null === $original ) {
-				delete_option( self::STATE_OPTION );
+				$wpdb->query(
+					$wpdb->prepare(
+						'DELETE s FROM %i AS s INNER JOIN %i AS l ON l.option_name=%s AND l.option_value LIKE %s WHERE s.option_name=%s',
+						$wpdb->options,
+						$wpdb->options,
+						self::LOCK_OPTION,
+						$wpdb->esc_like( Database::lock_token( $lock ) ) . '|%',
+						self::STATE_OPTION
+					)
+				);
+				self::flush_state_cache();
 			} else {
-				update_option( self::STATE_OPTION, $original, false );
+				$this->write_state( $original, $lock );
 			}
 			return new \WP_Error( 'urlsniff_clear_failed', __( 'Previous results could not be cleared, so the new scan was not started. Your previous results were kept.', 'urlsniff' ) );
+		}
+		if ( ! Database::lock_held( $lock ) ) {
+			return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'This request no longer owns the scan lock, so the new scan was not started.', 'urlsniff' ) );
 		}
 		if ( ! empty( $previous['scan_id'] ) && $previous['scan_id'] !== $scan_id ) {
 			// Pending batches of the replaced scan would exit on their own; remove them anyway.
@@ -352,7 +395,9 @@ final class Scanner {
 		}
 		if ( 0 === $total ) {
 			$this->record_history( $state );
-			update_option( self::STATE_OPTION, $state, false );
+			if ( ! $this->write_state( $state, $lock ) ) {
+				return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'This request no longer owns the scan lock, so the new scan was not started.', 'urlsniff' ) );
+			}
 		}
 		return true;
 	}
@@ -380,6 +425,11 @@ final class Scanner {
 		$alloptions = wp_cache_get( 'alloptions', 'options' );
 		if ( is_array( $alloptions ) && isset( $alloptions[ self::STATE_OPTION ] ) ) {
 			wp_cache_delete( 'alloptions', 'options' );
+		}
+		$notoptions = wp_cache_get( 'notoptions', 'options' );
+		if ( is_array( $notoptions ) && isset( $notoptions[ self::STATE_OPTION ] ) ) {
+			unset( $notoptions[ self::STATE_OPTION ] );
+			wp_cache_set( 'notoptions', $notoptions, 'options' );
 		}
 	}
 
@@ -414,11 +464,23 @@ final class Scanner {
 		if ( $updated > 0 ) {
 			return true;
 		}
-		// Zero rows: the value was unchanged, the state row is missing, or the lock was lost.
-		if ( ! Database::lock_held( $lock ) ) {
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				'INSERT INTO %i (option_name,option_value,autoload) SELECT %s,%s,%s FROM %i WHERE option_name=%s AND option_value LIKE %s ON DUPLICATE KEY UPDATE option_value=VALUES(option_value)',
+				$wpdb->options,
+				self::STATE_OPTION,
+				$value,
+				'no',
+				$wpdb->options,
+				self::LOCK_OPTION,
+				$wpdb->esc_like( Database::lock_token( $lock ) ) . '|%'
+			)
+		);
+		self::flush_state_cache();
+		if ( false === $inserted || ! Database::lock_held( $lock ) ) {
 			return false;
 		}
-		return $this->state_is( $state ) || ( update_option( self::STATE_OPTION, $state, false ) && $this->state_is( $state ) );
+		return $this->state_is( $state );
 	}
 
 	/**
@@ -433,13 +495,37 @@ final class Scanner {
 			return $lock;
 		}
 		try {
+			$this->reconcile_locked( $lock );
 			if ( $this->get_progress()['active'] ) {
 				return new \WP_Error( 'urlsniff_scan_active', __( 'This action is unavailable while a scan is running.', 'urlsniff' ) );
 			}
-			return call_user_func( $operation );
+			return call_user_func( $operation, $lock );
 		} finally {
 			$this->release_lock( $lock );
 		}
+	}
+
+	/**
+	 * Renew the current lock lease without changing its ownership token.
+	 *
+	 * @param string $lock Lock value returned when it was acquired.
+	 * @return bool Whether this request still owns the lock.
+	 */
+	public function refresh_lock( $lock ) {
+		global $wpdb;
+		$parts   = explode( '|', (string) $lock );
+		$ttl     = 3 === count( $parts ) ? max( 1, min( self::LOCK_TTL, absint( $parts[2] ) ) ) : self::LOCK_TTL;
+		$renewed = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET option_value=%s WHERE option_name=%s AND option_value LIKE %s',
+				$wpdb->options,
+				maybe_serialize( Database::lock_token( $lock ) . '|' . time() . '|' . $ttl ),
+				self::LOCK_OPTION,
+				$wpdb->esc_like( Database::lock_token( $lock ) ) . '|%'
+			)
+		);
+		wp_cache_delete( self::LOCK_OPTION, 'options' );
+		return false !== $renewed && ( $renewed > 0 || Database::lock_held( $lock ) );
 	}
 
 	/**
@@ -485,11 +571,7 @@ final class Scanner {
 			$limit = (int) ini_get( 'max_execution_time' );
 			if ( $limit > 0 && $limit < self::MIN_WORKER_TIME ) {
 				// No batch could ever start a check, so stop instead of rescheduling an empty batch forever.
-				$this->interrupt(
-					$state,
-					/* translators: 1: PHP max_execution_time in seconds, 2: minimum seconds UrlSniff needs. */
-					sprintf( __( 'PHP\'s max_execution_time (%1$d seconds) is too short for UrlSniff\'s background checks, which need at least %2$d seconds. Ask your host to raise it, then start a new scan.', 'urlsniff' ), $limit, self::MIN_WORKER_TIME )
-				);
+				$this->interrupt( $state, self::time_limit_message( $limit ) );
 				$this->finish_batch( $state, $lock, $scan_id, false, false );
 				return;
 			}
@@ -719,6 +801,27 @@ final class Scanner {
 			$budget        = min( $budget, $limit - ( microtime( true ) - $request_start ) - self::TIME_SAFETY_MARGIN );
 		}
 		return max( 0.0, min( 120.0, $budget ) );
+	}
+
+	/**
+	 * PHP's max_execution_time when it is too short for a background batch to check any URL.
+	 *
+	 * @return int Seconds, or 0 when the limit is unlimited or long enough.
+	 */
+	public static function short_time_limit() {
+		$limit = (int) ini_get( 'max_execution_time' );
+		return $limit > 0 && $limit < self::MIN_WORKER_TIME ? $limit : 0;
+	}
+
+	/**
+	 * Administrator-facing text for an execution time limit that is too short.
+	 *
+	 * @param int $limit PHP max_execution_time in seconds.
+	 * @return string
+	 */
+	public static function time_limit_message( $limit ) {
+		/* translators: 1: PHP max_execution_time in seconds, 2: minimum seconds UrlSniff needs. */
+		return sprintf( __( 'PHP\'s max_execution_time (%1$d seconds) is too short for UrlSniff\'s background checks, which need at least %2$d seconds. Ask your host to raise it, then start a new scan.', 'urlsniff' ), (int) $limit, self::MIN_WORKER_TIME );
 	}
 
 	/**
@@ -1044,26 +1147,93 @@ final class Scanner {
 	}
 
 	/**
-	 * Return normalized progress for the current scan.
+	 * Whether a stored scan state needs its timeout or its history summary written.
 	 *
-	 * @return array
+	 * @param mixed $state Stored scan state.
+	 * @return bool
 	 */
-	public function get_progress() {
-		$state   = get_option( self::STATE_OPTION, array() );
-		$changed = false;
-		if ( ! empty( $state['active'] ) && time() - absint( $state['last_activity'] ?? $state['started'] ?? 0 ) > self::LOCK_TTL ) {
+	private function needs_reconciliation( $state ) {
+		if ( ! is_array( $state ) ) {
+			return false;
+		}
+		if ( ! empty( $state['active'] ) ) {
+			return time() - absint( $state['last_activity'] ?? $state['started'] ?? 0 ) > self::LOCK_TTL;
+		}
+		return in_array( $state['status'] ?? '', array( 'completed', 'interrupted' ), true ) && empty( $state['history_recorded'] );
+	}
+
+	/**
+	 * Persist an overdue timeout or missing history summary, for callers that do not hold the scan lock.
+	 *
+	 * The state read here is only a hint. Ownership of the scan lock is taken before anything is written and the state
+	 * is read again under it, so a request that was paused after reading an old state (for example while a new scan
+	 * started) finds the newer state and changes nothing. When the lock is busy the work is skipped; whoever holds it
+	 * reconciles, and the next request retries.
+	 *
+	 * @return void
+	 */
+	public function reconcile() {
+		$state = get_option( self::STATE_OPTION, array() );
+		if ( ! $this->needs_reconciliation( $state ) ) {
+			return;
+		}
+		/**
+		 * Fires after an unlocked progress request has read the scan state and before it reconciles it.
+		 * Present so the automated tests can pause a request at this exact point.
+		 *
+		 * @param array $state Scan state as first read.
+		 */
+		do_action( 'urlsniff_progress_state_read', $state );
+		$lock = $this->acquire_lock();
+		if ( is_wp_error( $lock ) ) {
+			return;
+		}
+		try {
+			$this->reconcile_locked( $lock );
+		} finally {
+			$this->release_lock( $lock );
+		}
+	}
+
+	/**
+	 * Mark an overdue scan interrupted and record the history summary of a finished scan. Caller holds the scan lock.
+	 *
+	 * The state is read again from the database here, never taken from an earlier read. Every write is conditional on
+	 * the lock still being held, and the summary counts only the scan being summarised.
+	 *
+	 * @param string $lock Scan lock value held by the caller.
+	 * @return void
+	 */
+	private function reconcile_locked( $lock ) {
+		self::flush_state_cache();
+		$state = get_option( self::STATE_OPTION, array() );
+		if ( ! $this->needs_reconciliation( $state ) ) {
+			return;
+		}
+		if ( ! empty( $state['active'] ) ) {
 			$state['active']   = false;
 			$state['status']   = 'interrupted';
 			$state['finished'] = time();
 			$state['error']    = __( 'No scan activity was recorded recently. Start a new scan to continue.', 'urlsniff' );
-			$changed           = true;
 		}
-		if ( empty( $state['active'] ) && in_array( $state['status'] ?? '', array( 'completed', 'interrupted' ), true ) && empty( $state['history_recorded'] ) ) {
-			$this->record_history( $state );
-			$changed = true;
-		}
-		if ( $changed ) {
-			update_option( self::STATE_OPTION, $state, false );
+		$this->record_history( $state );
+		$this->write_state( $state, $lock );
+	}
+
+	/**
+	 * Return normalized progress for the current scan. Reading progress never writes anything: an overdue active scan is
+	 * reported as interrupted here, and reconcile() persists that under the scan lock.
+	 *
+	 * @return array
+	 */
+	public function get_progress() {
+		$state = get_option( self::STATE_OPTION, array() );
+		$state = is_array( $state ) ? $state : array();
+		if ( ! empty( $state['active'] ) && $this->needs_reconciliation( $state ) ) {
+			$state['active']   = false;
+			$state['status']   = 'interrupted';
+			$state['finished'] = time();
+			$state['error']    = __( 'No scan activity was recorded recently. Start a new scan to continue.', 'urlsniff' );
 		}
 		$total = absint( $state['total'] ?? 0 );
 		$done  = min( $total, absint( $state['done'] ?? 0 ) );
@@ -1091,7 +1261,8 @@ final class Scanner {
 		if ( ! empty( $state['history_recorded'] ) ) {
 			return true;
 		}
-		$saved = Database::save_scan_history( $state );
+		// Every caller summarises the stored scan state, which owns the results table, so unlabeled legacy rows count.
+		$saved = Database::save_scan_history( $state, true );
 		if ( is_wp_error( $saved ) ) {
 			$state['history_error'] = $saved->get_error_message();
 			return false;
