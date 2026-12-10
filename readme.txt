@@ -3,29 +3,71 @@ Contributors: urlsniff
 Tags: broken links, link checker, site health, audit
 Requires at least: 6.2
 Requires PHP: 8.0
-Stable tag: 1.2.1
+Stable tag: 1.2.2
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Privacy-first background auditing for broken links and images.
+Find and fix broken links and images from your own WordPress server. No external service, API subscription or SaaS account needed.
 
 == Description ==
 
-UrlSniff audits links and image sources in public post types and stores results in a site-specific database table. Checks are performed by your WordPress server using the WordPress HTTP API. No audit results are sent to a third-party service.
+**UrlSniff finds broken links and broken images in your WordPress content and helps you fix them, using nothing but your own website.** It is built for site owners, editors, agencies and freelancers who look after sites with many posts and pages and do not want visitors to land on dead links.
 
-Features include:
+**No outside service is needed.** Every URL is checked directly from your WordPress server using the WordPress HTTP API. There is no paid link-checking service, no API subscription and no SaaS account to sign up for, and no audit results are sent to a third party. (The website behind each link you check simply receives an ordinary web request from your server.)
 
-* Internal and external link checks, image URL checks, and manually followed redirects.
-* Daily, weekly, or 30-day automatic scans using bounded background batches.
-* Searchable, status-filterable, paginated results and a consistent CSV export of the current audit (the results of the most recent scan).
-* Individual rechecks, link URL editing, unlinking, and result dismissal.
-* Unlimited scan history of summary counts with broken-link trends; clear history without deleting current results. History is a summary only: earlier scans' detailed results and URLs are not retained, and detailed results, row actions and CSV export apply to the current audit.
-* Exact URL, domain, URL-prefix, and post-ID scan exclusions.
-* Reviewed bulk link replacements: enter proposed URLs, preview the selected edits, then explicitly apply them. Applicable replacements for a post are matched against its original content and written in one update; overlapping selections are reported as conflicts.
-* Scan-aware controls, clearable scan-history summaries, and dashboard email support.
-* Dashboard with Total Results, Broken and Healthy cards for the latest scan, plus a separate Scan History page.
-* SSRF protection: hostname validation, bounded UDP DNS lookups, IPv4/IPv6 public-address validation, and requests pinned to the validated addresses before any connection is made (cURL and a direct connection required). If UDP DNS is unavailable, background scans record an Error rather than use the operating-system resolver, whose lookups cannot be time-limited.
-* Request timeouts, limited response reads, and redirect caps.
+= How a scan works =
+
+1. Open **UrlSniff** in the WordPress dashboard and select **Start scan**. If results from an earlier scan exist, you are asked to confirm that they will be replaced.
+2. UrlSniff reads your published and private content in all public post types and collects the links (`<a href>`) and images (`<img src>`) it finds. Relative links are resolved against the address of the page that contains them, as a browser would.
+3. The checks run in small background batches through WP-Cron, so you can leave the page. The dashboard shows Preparing, then Scanning with the number of content items done, then Completed.
+
+= How broken links and images are identified =
+
+Each URL is requested from your server and redirects are followed up to a fixed limit. The result is shown as:
+
+* **OK** - the final answer was a normal success or redirect response.
+* **Broken** - the final answer was HTTP 404 (not found) or 410 (gone).
+* **Error** - UrlSniff could not tell whether the URL works, for example a timeout, a blocked-by-the-site response such as 403, a rate limit or a server error. These are not counted as broken links.
+* **Blocked** - UrlSniff did not send the request because the destination is a private or reserved address, or because a hosting requirement is missing.
+* **Redirect error** - a redirect had no destination or went on for too long.
+
+= Review and fix =
+
+* Search results, filter them by status and page through them.
+* **Recheck** a single URL after you fixed something.
+* **Edit URL** replaces a link URL (or an image address) in the post that contains it. **Unlink** removes the link but keeps its text (links only). **Dismiss** hides a result in UrlSniff without changing your content.
+* **Bulk repairs**: type a replacement URL for several broken links, preview the changes, then apply them in one reviewed step. UrlSniff never guesses replacements and never changes content on its own.
+* If someone saves the same post in the WordPress editor while a repair is being applied, UrlSniff does not overwrite their newer version. The repair is reported as a conflict, the result stays in the list, and you can recheck it and try again.
+
+These actions are unavailable while a scan is running and require permission to edit the post.
+
+= Scan history and the current audit =
+
+UrlSniff keeps one detailed audit: the results of the most recent scan. Row actions, bulk repairs and CSV export all work on that current audit. Earlier scans are not kept in detail. What stays available from earlier scans is a summary on the Scan History page (status, dates, number of content items and results, broken links, errors and the change from the previous scan). You can clear the history summaries at any time without deleting current results.
+
+= CSV export =
+
+**Export CSV** downloads the whole current audit (not only the visible page) as `urlsniff-results-YYYY-MM-DD.csv`, with the URL, final URL, content title, post ID, type, HTTP status, result, error and check time. The file is produced as one consistent snapshot after a scan has finished. If the export cannot be completed, you get an error message instead of a partly written file.
+
+= Scheduled scans =
+
+In **UrlSniff > Settings** choose Disabled, Daily, Weekly or Every 30 days. A scheduled scan is skipped if another scan is still running, and it keeps your previous results if it cannot start. Scheduled scans rely on WP-Cron; quiet sites may need a system cron that calls WordPress cron regularly. Settings also let you turn external-link or image checks off and exclude exact URLs, domains, URL prefixes or post IDs.
+
+= What is in the downloadable plugin package =
+
+The ZIP file contains a single `urlsniff` folder with `urlsniff.php`, `uninstall.php`, the `includes` and `assets` folders, `readme.txt`, `USER-GUIDE.md`, `CHANGELOG.md` and `LICENSE`. There are no test or development files and no third-party libraries.
+
+= Installation and first scan =
+
+1. Upload the ZIP in **Plugins > Add New > Upload Plugin** and select **Install Now**, then **Activate Plugin**.
+2. Open **UrlSniff** in the dashboard and select **Start scan**.
+3. Wait until the status shows **Completed**. Review the results, fix or export them, and check the Requirements section below if the scan reports a hosting problem.
+
+= Safety =
+
+* URL checks are protected against server-side request forgery: hostname validation, bounded UDP DNS lookups, validation of IPv4 and IPv6 addresses, and requests pinned to the validated addresses before any connection is made (cURL and a direct connection are required). If UDP DNS is unavailable, background scans record an Error rather than use the operating-system resolver, whose lookups cannot be time-limited.
+* Request timeouts, limited response reads and redirect caps keep each check bounded.
+* Previous results are replaced only after the background worker has confirmed that it can run; if it cannot (for example PHP max_execution_time is below 10 seconds for background requests), the previous results and CSV export stay available and the reason is shown.
 
 == Requirements ==
 
@@ -45,11 +87,11 @@ Why a proxy blocks checks: with a proxy, the proxy chooses which address to conn
 
 == Installation ==
 
-The ZIP file (`urlsniff-1.2.1.zip`) contains one `urlsniff` folder with the plugin files only: `urlsniff.php`, `uninstall.php`, `includes`, `assets`, `readme.txt`, `USER-GUIDE.md`, `CHANGELOG.md` and `LICENSE`. There are no development files or third-party libraries.
+The ZIP file (`urlsniff-1.2.2.zip`) contains one `urlsniff` folder with the plugin files only: `urlsniff.php`, `uninstall.php`, `includes`, `assets`, `readme.txt`, `USER-GUIDE.md`, `CHANGELOG.md` and `LICENSE`. There are no development files or third-party libraries.
 
 1. Upload the ZIP in Plugins > Add New > Upload Plugin, or upload the `urlsniff` directory to `/wp-content/plugins/`.
 2. Activate UrlSniff.
-3. Open UrlSniff in the dashboard, select Start scan and wait for the status to show Completed. WP-Cron must run for background batches and automatic schedules to continue. If the server cannot run the scan (for example PHP max_execution_time is below 10 seconds), UrlSniff explains why and keeps your previous results.
+3. Open UrlSniff in the dashboard, select Start scan and wait for the status to show Completed. WP-Cron must run for background batches and automatic schedules to continue. If the server cannot run the scan (for example PHP max_execution_time is below 10 seconds for background requests), UrlSniff explains why and keeps your previous results.
 
 == Frequently Asked Questions ==
 
@@ -91,13 +133,21 @@ Current results store the URL, post ID, link text, type, HTTP result, and timest
 
 = How are results and history cleared? =
 
-Starting a new manual scan replaces the detailed results of the current audit after confirmation when results exist; cancelling leaves them untouched. Scheduled scans also replace the current result set when they start, and earlier detailed results are not kept. A scan that cannot start (for example PHP max_execution_time below 10 seconds, no PHP DOM, or no way to schedule the background task) leaves the previous results and CSV export untouched. CSV export is one consistent snapshot of the current audit; a new scan cannot start while an export is running. Clear History deletes scan summaries only and does not delete current results. Deactivation retains UrlSniff data, marks an active scan as interrupted, and clears scheduled events; automatic schedules are restored when the plugin runs again. Uninstall deletes UrlSniff's tables, settings, scan state, and scheduled tasks.
+Starting a new manual scan replaces the detailed results of the current audit after confirmation when results exist; cancelling leaves them untouched. Scheduled scans also replace the current result set, and earlier detailed results are not kept. The previous results are removed only when the first background batch of the new scan has passed its own checks (for example the PHP time limit that applies to background requests); until then the dashboard and CSV export keep showing the previous audit. A scan that cannot start (for example PHP max_execution_time below 10 seconds, no PHP DOM, or no way to schedule the background task) leaves the previous results and CSV export untouched. CSV export is one consistent snapshot of the current audit; a new scan cannot start while an export is running. Clear History deletes scan summaries only and does not delete current results. Deactivation retains UrlSniff data, marks an active scan as interrupted, and clears scheduled events; automatic schedules are restored when the plugin runs again. Uninstall deletes UrlSniff's tables, settings, scan state, and scheduled tasks.
 
 = What support is included? =
 
 Contact hello.codedbyabdullah@gmail.com for support by email. Support covers installation and configuration questions, clarification of documented features, and investigation of reproducible UrlSniff bugs. Custom development and issues caused by hosting or unrelated third-party products are outside the plugin's support scope.
 
 == Changelog ==
+
+= 1.2.2 =
+* Fix: a replacement scan no longer deletes the previous audit before the background worker is ready. The new scan is staged first; the previous results, dashboard and CSV export stay in place until the first worker has passed its own prerequisites (including its own PHP execution limit, which can differ from the admin request limit) and only then commits the replacement under the scan lock. If the worker cannot run, the previous audit is restored, the reason is shown and a later scan works normally.
+* Fix: CSV export validates temporary storage, checks every header and row write, verifies the finished buffer and only then sends the download. A failed write, unavailable storage or an incomplete buffer returns a clear error instead of a truncated file that looks successful. The exact length is announced so an interrupted transfer is reported by the browser.
+* Fix: a failed grouped history query is a read error. No zero-count summary is saved, the results remain and the operation is retried later with the correct totals.
+* Fix: Edit URL, Unlink and bulk repairs share one conflict-safe save. The content update is conditional on the exact stored content the repair was prepared from, checked inside the same SQL UPDATE that WordPress's normal wp_update_post() runs, so a concurrent editor save is never overwritten. Hooks, revisions and caches behave as for any WordPress save. On a conflict nothing is written, the affected results stay and the conflict is reported.
+* Docs: the readme, user guide and README now describe the plugin for buyers: what it does and for whom, the scan workflow, how broken links and images are identified, review and repair actions, history versus the current audit, CSV export, scheduling, package contents, installation, first scan and hosting limits.
+* Tests: regression tests for each fix (cron worker limit below 10 with an admin limit of 10 or more, CSV stream and header and row write failures, a failed history query with a later successful retry, and concurrent editor saves for Edit URL, Unlink and bulk repairs including one that lands between the comparison and the UPDATE).
 
 = 1.2.1 =
 * Fix: bulk link replacements are matched against each post's original content and written in one update per post. A to B together with B to C turns the original A into B and the original B into C, in either selection order. Content that changed while the replacements were prepared, and selections that target the same link, are detected before anything is written, and only the results whose replacement was applied are cleared.

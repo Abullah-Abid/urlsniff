@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.2
+
+- Fix: a replacement scan no longer deletes the previous audit before the background worker is ready. The new scan is staged first; the previous results, dashboard and CSV export stay in place until the first worker has passed its own prerequisites (including its own PHP execution limit, which can differ from the admin request limit) and only then commits the replacement under the scan lock. If the worker cannot run, the previous audit is restored, the reason is shown and a later scan works normally.
+- Fix: CSV export validates temporary storage, checks every header and row write, verifies the finished buffer and only then sends the download. A failed write, unavailable storage or an incomplete buffer returns a clear error instead of a truncated file that looks successful. The exact length is announced so an interrupted transfer is reported by the browser.
+- Fix: a failed grouped history query is a read error. No zero-count summary is saved, the results remain and the operation is retried later with the correct totals.
+- Fix: Edit URL, Unlink and bulk repairs share one conflict-safe save. The content update is conditional on the exact stored content the repair was prepared from, checked inside the same SQL UPDATE that WordPress's normal wp_update_post() runs, so a concurrent editor save is never overwritten. Hooks, revisions and caches behave as for any WordPress save. On a conflict nothing is written, the affected results stay and the conflict is reported.
+- Docs: the readme, user guide and README now describe the plugin for buyers: what it does and for whom, the scan workflow, how broken links and images are identified, review and repair actions, history versus the current audit, CSV export, scheduling, package contents, installation, first scan and hosting limits.
+- Tests: regression tests for each fix (cron worker limit below 10 with an admin limit of 10 or more, CSV stream and header and row write failures, a failed history query with a later successful retry, and concurrent editor saves for Edit URL, Unlink and bulk repairs including one that lands between the comparison and the UPDATE).
+
 ## 1.2.1
 
 - Fix: bulk link replacements are matched against each post's original content and written in one update per post. A to B together with B to C turns the original A into B and the original B into C, in either selection order. Content that changed while the replacements were prepared, and selections that target the same link, are detected before anything is written, and only the results whose replacement was applied are cleared.

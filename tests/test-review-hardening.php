@@ -626,14 +626,19 @@ class UrlSniff_Review_Hardening_Test extends WP_Ajax_UnitTestCase {
 	}
 
 	/**
-	 * If the previous results cannot be cleared, the previous state is restored.
+	 * If the previous results cannot be cleared when the first worker commits the replacement, the previous state is
+	 * restored with an explanation and the previous results stay available.
 	 *
 	 * @return void
 	 */
 	public function test_failed_result_clear_restores_the_previous_state() {
 		$previous = $this->seed_previous_audit();
 		$table    = Database::table_name();
-		$break    = static function ( $query ) use ( $table ) {
+		$started  = Scanner::instance()->start();
+		$this->assertNotWPError( $started );
+		$this->assertSame( array( 'https://old.example/missing' ), array_keys( $this->rows() ), 'Nothing is cleared when the replacement is only staged.' );
+
+		$break = static function ( $query ) use ( $table ) {
 			if ( preg_match( '/^\s*DELETE\s+(?:\w+\s+)?FROM\s+`?' . preg_quote( $table, '/' ) . '`?(?:\s|$)/i', $query ) ) {
 				return 'SELECT * FROM urlsniff_forced_failure_missing_table';
 			}
@@ -641,16 +646,19 @@ class UrlSniff_Review_Hardening_Test extends WP_Ajax_UnitTestCase {
 		};
 		add_filter( 'query', $break );
 		$suppress = $GLOBALS['wpdb']->suppress_errors( true );
-		$result   = Scanner::instance()->start();
+		Scanner::instance()->process_batch( $started['scan_id'] );
 		$GLOBALS['wpdb']->suppress_errors( $suppress );
 		remove_filter( 'query', $break );
 
-		$this->assertWPError( $result );
-		$this->assertSame( 'urlsniff_clear_failed', $result->get_error_code() );
 		wp_cache_delete( Scanner::STATE_OPTION, 'options' );
-		$this->assertSame( $previous, get_option( Scanner::STATE_OPTION ) );
+		$state = get_option( Scanner::STATE_OPTION );
+		$this->assertSame( $previous['scan_id'] ?? 'previous-scan', $state['scan_id'] );
+		$this->assertFalse( $state['active'] );
+		$this->assertSame( 'completed', $state['status'] );
+		$this->assertStringContainsString( 'could not be cleared', $state['replacement_error'] );
 		$this->assertSame( array( 'https://old.example/missing' ), array_keys( $this->rows() ) );
-		$this->assertFalse( wp_next_scheduled( Scanner::BATCH_HOOK ) );
+		$this->assertFalse( wp_next_scheduled( Scanner::BATCH_HOOK, array( $started['scan_id'] ) ) );
+		$this->assertFalse( get_option( Scanner::LOCK_OPTION ) );
 	}
 
 	// ------------------------------------------------------------------ Related: migration and execution time.
@@ -891,22 +899,8 @@ class UrlSniff_Review_Hardening_Test extends WP_Ajax_UnitTestCase {
 		$previous_limit = (int) ini_get( 'max_execution_time' );
 		$request        = $_SERVER['REQUEST_TIME_FLOAT'] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Test-only save of the server variable that is restored below.
 		$this->requests = array();
-		// Starting a scan replaces earlier results, so the saved result is created once the scan exists.
+		// The first worker replaces earlier results once it is ready, so the saved result is created after that batch.
 		$progress = Scanner::instance()->start();
-		Database::save_result(
-			$post_id,
-			array(
-				'url'  => 'https://kept.example/',
-				'text' => 'kept',
-				'type' => 'link',
-			),
-			array(
-				'code'      => 200,
-				'final_url' => 'https://kept.example/',
-				'status'    => 'ok',
-				'error'     => '',
-			)
-		);
 		try {
 			set_time_limit( $limit );
 			$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true ) - $startup;
@@ -914,6 +908,22 @@ class UrlSniff_Review_Hardening_Test extends WP_Ajax_UnitTestCase {
 				$state = get_option( Scanner::STATE_OPTION );
 				$this->assertTrue( ! empty( $state['active'] ), "Batch {$batch} starts while the scan is still active (limit {$limit})." );
 				Scanner::instance()->process_batch( $progress['scan_id'] );
+				if ( 1 === $batch ) {
+					Database::save_result(
+						$post_id,
+						array(
+							'url'  => 'https://kept.example/',
+							'text' => 'kept',
+							'type' => 'link',
+						),
+						array(
+							'code'      => 200,
+							'final_url' => 'https://kept.example/',
+							'status'    => 'ok',
+							'error'     => '',
+						)
+					);
+				}
 			}
 		} finally {
 			set_time_limit( $previous_limit );

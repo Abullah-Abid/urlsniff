@@ -384,7 +384,7 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 		$this->assertSame( 1, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
 		$progress = \UrlSniff\Scanner::instance()->start();
 		$this->assertNotWPError( $progress );
-		$this->assertSame( 0, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ) );
+		$this->assertSame( 1, (int) $GLOBALS['wpdb']->get_var( 'SELECT COUNT(*) FROM ' . \UrlSniff\Database::table_name() ), 'The previous results stay until the first worker commits the replacement.' );
 		$this->assertSame( 'preparing', $progress['status'] );
 		$this->assertSame( 0, $progress['done'] );
 		$this->assertGreaterThan( 0, $progress['total'] );

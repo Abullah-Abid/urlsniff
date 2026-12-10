@@ -253,6 +253,11 @@ final class Scanner {
 					return new \WP_Error( 'urlsniff_scan_active', __( 'The scheduled scan was skipped because another scan is still running.', 'urlsniff' ) );
 				}
 			}
+			if ( ! empty( $previous['pending_commit'] ) ) {
+				// A replacement that has not started yet is replaced again: the audit it was going to replace is kept.
+				wp_clear_scheduled_hook( self::BATCH_HOOK, array( (string) ( $previous['scan_id'] ?? '' ) ) );
+				$previous = is_array( $previous['previous'] ?? null ) ? $previous['previous'] : array();
+			}
 			$post_types = array_values( get_post_types( array( 'public' => true ), 'names' ) );
 			if ( empty( $post_types ) ) {
 				$post_types = array( 'post', 'page' );
@@ -286,7 +291,12 @@ final class Scanner {
 					);
 				}
 			}
-			$committed = $this->commit_new_scan( $previous, $scan_id, $total, $post_types, $lock );
+			// With content to scan, the replacement is only staged here: the previous audit stays in place until the
+			// first worker has passed its own prerequisites (see commit_pending()). With nothing to scan there is no
+			// worker, so it is committed straight away.
+			$committed = $total > 0
+				? $this->stage_new_scan( $previous, $scan_id, $total, $post_types, $lock )
+				: $this->commit_new_scan( $previous, $scan_id, $total, $post_types, $lock );
 			if ( is_wp_error( $committed ) ) {
 				wp_clear_scheduled_hook( self::BATCH_HOOK, array( $scan_id ) );
 				return $committed;
@@ -296,6 +306,145 @@ final class Scanner {
 		} finally {
 			$this->release_lock( $lock );
 		}
+	}
+
+	/**
+	 * Record a replacement scan without touching the previous audit. Caller holds the scan lock.
+	 *
+	 * The previous scan state is kept inside the staged state, and the previous results and history stay exactly as
+	 * they are. The worker that runs the first batch commits the replacement once its own prerequisites pass, or
+	 * restores the previous audit and reports why it could not run.
+	 *
+	 * @param array  $previous Previous scan state.
+	 * @param string $scan_id New scan identifier.
+	 * @param int    $total Number of content items to scan.
+	 * @param array  $post_types Post types included in the scan.
+	 * @param string $lock Lock value held by this request.
+	 * @return true|\WP_Error
+	 */
+	private function stage_new_scan( $previous, $scan_id, $total, $post_types, $lock ) {
+		global $wpdb;
+		$previous = is_array( $previous ) ? $previous : array();
+		if ( ! empty( $previous['active'] ) ) {
+			$previous['active']   = false;
+			$previous['status']   = 'interrupted';
+			$previous['finished'] = time();
+			$previous['error']    = __( 'This scan was replaced by a newly confirmed scan.', 'urlsniff' );
+		}
+		unset( $previous['replacement_error'] );
+		if ( ! Database::lock_held( $lock ) ) {
+			return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'This request no longer owns the scan lock, so the new scan was not started.', 'urlsniff' ) );
+		}
+		if ( ! empty( $previous['scan_id'] ) ) {
+			// Discard rows from unrelated scan IDs while retaining this audit and legacy rows with no scan ID.
+			$pruned = $wpdb->query(
+				$wpdb->prepare(
+					'DELETE r FROM %i AS r INNER JOIN %i AS l ON l.option_name=%s AND l.option_value LIKE %s WHERE r.scan_id<>%s AND r.scan_id<>%s',
+					Database::table_name(),
+					$wpdb->options,
+					self::LOCK_OPTION,
+					$wpdb->esc_like( Database::lock_token( $lock ) ) . '|%',
+					(string) $previous['scan_id'],
+					''
+				)
+			);
+			if ( false === $pruned ) {
+				return new \WP_Error( 'urlsniff_previous_results_cleanup_failed', __( 'Results from the previous audit could not be isolated, so the new scan was not started.', 'urlsniff' ) );
+			}
+			if ( ! Database::lock_held( $lock ) ) {
+				return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'This request no longer owns the scan lock, so the new scan was not started.', 'urlsniff' ) );
+			}
+		}
+		// The previous audit's summary only adds data and is based on results that are still in place, so it is saved
+		// now. Its rows remain available until the first worker commits the replacement.
+		if ( ! empty( $previous['scan_id'] ) && in_array( $previous['status'] ?? '', array( 'completed', 'interrupted' ), true ) && empty( $previous['history_recorded'] ) ) {
+			$saved = Database::save_scan_history( $previous, true );
+			if ( is_wp_error( $saved ) ) {
+				return new \WP_Error( 'urlsniff_history_save_failed', $saved->get_error_message() );
+			}
+			$previous['history_recorded'] = true;
+			if ( ! Database::lock_held( $lock ) ) {
+				return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'This request no longer owns the scan lock, so the new scan was not started.', 'urlsniff' ) );
+			}
+		}
+		$staged = array(
+			'scan_id'        => $scan_id,
+			'active'         => true,
+			'status'         => 'preparing',
+			'cursor'         => 0,
+			'current_post'   => 0,
+			'items'          => array(),
+			'item_cursor'    => 0,
+			'attempt'        => 0,
+			'total'          => $total,
+			'done'           => 0,
+			'post_types'     => $post_types,
+			'started'        => time(),
+			'last_activity'  => time(),
+			'finished'       => 0,
+			'pending_commit' => true,
+			'previous'       => $previous,
+		);
+		if ( ! $this->write_state( $staged, $lock ) ) {
+			return new \WP_Error( 'urlsniff_state_save_failed', __( 'The new scan could not be saved, so it was not started. Your previous results were kept.', 'urlsniff' ) );
+		}
+		if ( ! empty( $previous['scan_id'] ) && $previous['scan_id'] !== $scan_id ) {
+			// Pending batches of the replaced scan would exit on their own; remove them anyway.
+			wp_clear_scheduled_hook( self::BATCH_HOOK, array( (string) $previous['scan_id'] ) );
+		}
+		return true;
+	}
+
+	/**
+	 * Commit a staged replacement scan. Called by the worker, under the scan lock, after its prerequisites passed.
+	 *
+	 * @param array  $state Staged scan state.
+	 * @param string $lock Lock value held by the worker.
+	 * @return true|\WP_Error
+	 */
+	private function commit_pending( $state, $lock ) {
+		$previous = is_array( $state['previous'] ?? null ) ? $state['previous'] : array();
+		return $this->commit_new_scan( $previous, (string) $state['scan_id'], absint( $state['total'] ), (array) ( $state['post_types'] ?? array() ), $lock );
+	}
+
+	/**
+	 * Give up on a staged replacement: the previous audit is restored with an explanation. Caller holds the lock.
+	 *
+	 * @param array  $state Staged scan state.
+	 * @param string $lock Lock value held by the worker.
+	 * @param string $scan_id Staged scan identifier.
+	 * @param string $message Reason shown to the administrator.
+	 * @return void
+	 */
+	private function abort_pending( $state, $lock, $scan_id, $message ) {
+		wp_clear_scheduled_hook( self::BATCH_HOOK, array( $scan_id ) );
+		$restored = self::restored_previous( $state, $message );
+		if ( in_array( $restored['status'] ?? '', array( 'completed', 'interrupted' ), true ) ) {
+			$this->record_history( $restored );
+		}
+		$this->write_state( $restored, $lock );
+	}
+
+	/**
+	 * The state to show when a staged replacement never started: the previous audit plus the reason.
+	 *
+	 * @param array  $state Staged scan state.
+	 * @param string $message Reason.
+	 * @return array
+	 */
+	private static function restored_previous( $state, $message ) {
+		$previous = is_array( $state['previous'] ?? null ) ? $state['previous'] : array();
+		if ( empty( $previous['scan_id'] ) ) {
+			// There was no previous audit: the replacement itself ends as interrupted.
+			unset( $state['pending_commit'], $state['previous'] );
+			$state['active']   = false;
+			$state['status']   = 'interrupted';
+			$state['finished'] = time();
+			$state['error']    = $message;
+			return $state;
+		}
+		$previous['replacement_error'] = $message;
+		return $previous;
 	}
 
 	/**
@@ -571,6 +720,11 @@ final class Scanner {
 			$limit = (int) ini_get( 'max_execution_time' );
 			if ( $limit > 0 && $limit < self::MIN_WORKER_TIME ) {
 				// No batch could ever start a check, so stop instead of rescheduling an empty batch forever.
+				if ( ! empty( $state['pending_commit'] ) ) {
+					// The previous audit was never replaced: restore it and report the problem.
+					$this->abort_pending( $state, $lock, $scan_id, self::time_limit_message( $limit ) . ' ' . __( 'No scan was started and your existing results were kept.', 'urlsniff' ) );
+					return;
+				}
 				$this->interrupt( $state, self::time_limit_message( $limit ) );
 				$this->finish_batch( $state, $lock, $scan_id, false, false );
 				return;
@@ -580,9 +734,26 @@ final class Scanner {
 			// the lock expires and resumes from the last checkpoint saved below.
 			$watchdog = $this->schedule_batch( $scan_id, (int) ceil( $budget ) + self::LOCK_GRACE + 15 );
 			if ( is_wp_error( $watchdog ) ) {
+				if ( ! empty( $state['pending_commit'] ) ) {
+					$this->abort_pending( $state, $lock, $scan_id, $watchdog->get_error_message() . ' ' . __( 'The new scan was not started and your previous results were kept.', 'urlsniff' ) );
+					return;
+				}
 				$this->interrupt( $state, $watchdog->get_error_message() );
 				$this->finish_batch( $state, $lock, $scan_id, false, false );
 				return;
+			}
+			if ( ! empty( $state['pending_commit'] ) ) {
+				// The worker is ready: only now is the previous audit replaced.
+				$committed = $this->commit_pending( $state, $lock );
+				if ( is_wp_error( $committed ) ) {
+					$this->abort_pending( $state, $lock, $scan_id, $committed->get_error_message() );
+					return;
+				}
+				self::flush_state_cache();
+				$state = get_option( self::STATE_OPTION, array() );
+				if ( ! empty( $state['pending_commit'] ) || ! is_array( $state ) ) {
+					return;
+				}
 			}
 			$settings = wp_parse_args( get_option( 'urlsniff_settings', array() ), Database::default_settings() );
 			// Keep each cron request bounded even when the user selects a larger batch.
@@ -1210,7 +1381,11 @@ final class Scanner {
 		if ( ! $this->needs_reconciliation( $state ) ) {
 			return;
 		}
-		if ( ! empty( $state['active'] ) ) {
+		if ( ! empty( $state['active'] ) && ! empty( $state['pending_commit'] ) ) {
+			// The replacement never started, so the previous audit is still the current one.
+			wp_clear_scheduled_hook( self::BATCH_HOOK, array( (string) ( $state['scan_id'] ?? '' ) ) );
+			$state = self::restored_previous( $state, __( 'The new scan did not start in time, so your previous results were kept. Start a new scan to try again.', 'urlsniff' ) );
+		} elseif ( ! empty( $state['active'] ) ) {
 			$state['active']   = false;
 			$state['status']   = 'interrupted';
 			$state['finished'] = time();
@@ -1230,10 +1405,14 @@ final class Scanner {
 		$state = get_option( self::STATE_OPTION, array() );
 		$state = is_array( $state ) ? $state : array();
 		if ( ! empty( $state['active'] ) && $this->needs_reconciliation( $state ) ) {
-			$state['active']   = false;
-			$state['status']   = 'interrupted';
-			$state['finished'] = time();
-			$state['error']    = __( 'No scan activity was recorded recently. Start a new scan to continue.', 'urlsniff' );
+			if ( ! empty( $state['pending_commit'] ) ) {
+				$state = self::restored_previous( $state, __( 'The new scan did not start in time, so your previous results were kept. Start a new scan to try again.', 'urlsniff' ) );
+			} else {
+				$state['active']   = false;
+				$state['status']   = 'interrupted';
+				$state['finished'] = time();
+				$state['error']    = __( 'No scan activity was recorded recently. Start a new scan to continue.', 'urlsniff' );
+			}
 		}
 		$total = absint( $state['total'] ?? 0 );
 		$done  = min( $total, absint( $state['done'] ?? 0 ) );
@@ -1248,6 +1427,8 @@ final class Scanner {
 			'finished'      => absint( $state['finished'] ?? 0 ),
 			'error'         => sanitize_text_field( $state['error'] ?? '' ),
 			'history_error' => sanitize_text_field( $state['history_error'] ?? '' ),
+			// Why the most recent replacement scan could not start (the previous audit is shown meanwhile).
+			'replace_error' => sanitize_text_field( $state['replacement_error'] ?? '' ),
 		);
 	}
 
@@ -1283,6 +1464,12 @@ final class Scanner {
 			$state = get_option( self::STATE_OPTION, array() );
 		}
 		if ( empty( $state['active'] ) ) {
+			return;
+		}
+		if ( ! empty( $state['pending_commit'] ) ) {
+			$state = self::restored_previous( $state, __( 'The plugin was deactivated before the new scan started, so your previous results were kept.', 'urlsniff' ) );
+			$this->record_history( $state );
+			update_option( self::STATE_OPTION, $state, false );
 			return;
 		}
 		$state['active']   = false;

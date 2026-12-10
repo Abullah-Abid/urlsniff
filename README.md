@@ -2,6 +2,8 @@
 
 UrlSniff is a lightweight, privacy-first WordPress plugin for auditing broken links, redirects, and image URLs in your site's content.
 
+Every URL is checked directly from your own WordPress server. No paid external checking service, API subscription or SaaS account is needed. See [readme.txt](readme.txt) for the buyer overview: what it does, who it is for, how a scan and a repair work, what history and CSV export contain, scheduling, what is in the ZIP and how to install it and run the first scan.
+
 **Author:** Muhammad Abdullah
 
 ## Support

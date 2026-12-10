@@ -185,7 +185,9 @@ final class Database {
 			$wpdb->prepare( 'SELECT status,COUNT(*) AS item_count FROM %i WHERE scan_id=%s OR scan_id=%s GROUP BY status', $table, $scan_id, $include_legacy ? '' : $scan_id ),
 			ARRAY_A
 		);
-		if ( null === $rows ) {
+		// wpdb::get_results() returns an empty array, not null, when the query fails; a failed read must never be
+		// recorded as a scan with zero results.
+		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
 			return new \WP_Error( 'urlsniff_history_read_failed', __( 'Scan results could not be summarized for history.', 'urlsniff' ) );
 		}
 		$counts = array_fill_keys( array( 'broken', 'error' ), 0 );

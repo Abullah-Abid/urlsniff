@@ -520,7 +520,7 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 		$this->assertTrue( $state['active'] );
 		$this->assertSame( 'preparing', $state['status'] );
 		$this->assertEmpty( $state['history_recorded'] ?? false, 'The new scan was not given a summary.' );
-		$this->assertSame( 0, $this->result_count(), 'The new scan\'s results were not touched.' );
+		$this->assertSame( 2, $this->result_count(), 'The previous audit stays in place until the first worker commits the replacement.' );
 		$this->assertSame( 1, (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i', Database::history_table_name() ) ) );
 		$old = $wpdb->get_row( $wpdb->prepare( 'SELECT * FROM %i WHERE scan_id=%s', Database::history_table_name(), 'scan-one' ), ARRAY_A );
 		$this->assertSame( '2', (string) $old['result_count'] );
@@ -721,8 +721,8 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 		$this->assertNotWPError( $started );
 		$this->assertTrue( $started['active'] );
 		$this->assertNotSame( 'previous-scan', $started['scan_id'] );
-		$this->assertSame( 0, $this->result_count() );
 		$this->assertNotFalse( wp_next_scheduled( Scanner::BATCH_HOOK, array( $started['scan_id'] ) ) );
+		$this->assertSame( 1, $this->result_count(), 'The previous results stay until the first worker has passed its prerequisites.' );
 	}
 
 	// ------------------------------------------------------------------ 4. Consistent CSV export.
@@ -828,7 +828,7 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 		// Once the export has finished, the replacement scan starts normally.
 		$started = Scanner::instance()->start();
 		$this->assertNotWPError( $started );
-		$this->assertSame( 0, $this->result_count() );
+		$this->assertSame( 620, $this->result_count(), 'The exported audit stays in place until the first worker commits the replacement.' );
 	}
 
 	/**
@@ -957,10 +957,12 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 		$guide     = file_get_contents( $root . '/USER-GUIDE.md' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		$readme    = file_get_contents( $root . '/readme.txt' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		$changelog = file_get_contents( $root . '/changelog.md' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
-		$this->assertSame( '1.2.1', URLSNIFF_VERSION );
-		$this->assertStringContainsString( 'Stable tag: 1.2.1', $readme );
-		$this->assertStringContainsString( 'UrlSniff 1.2.1', $guide );
+		$this->assertSame( '1.2.2', URLSNIFF_VERSION );
+		$this->assertStringContainsString( 'Stable tag: 1.2.2', $readme );
+		$this->assertStringContainsString( 'UrlSniff 1.2.2', $guide );
+		$this->assertStringContainsString( '## 1.2.2', $changelog );
 		$this->assertStringContainsString( '## 1.2.1', $changelog );
+		$this->assertStringContainsString( '= 1.2.2 =', $readme );
 		$this->assertStringContainsString( '= 1.2.1 =', $readme );
 		foreach ( array( $guide, $readme ) as $text ) {
 			$this->assertStringContainsString( 'summary', $text );
@@ -969,7 +971,7 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 			$this->assertStringContainsString( 'root-relative', $text );
 		}
 		$this->assertStringContainsString( 'does not keep earlier detailed results', $guide );
-		$this->assertStringContainsString( 'urlsniff-1.2.1.zip', $guide );
+		$this->assertStringContainsString( 'urlsniff-1.2.2.zip', $guide );
 		$this->assertStringContainsString( 'different schemes, hosts or ports', $guide );
 		$this->assertStringContainsString( 'other non-conflicting replacements for that post can still apply', $guide );
 		// The 1.2.0 entry is consolidated: no entry contradicts or "corrects" another one.

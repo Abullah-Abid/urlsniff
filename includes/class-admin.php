@@ -152,7 +152,7 @@ final class Admin {
 				$status = 404;
 			} elseif ( 'urlsniff_edit_forbidden' === $code ) {
 				$status = 403;
-			} elseif ( 'urlsniff_result_outdated' === $code ) {
+			} elseif ( in_array( $code, array( 'urlsniff_result_outdated', 'urlsniff_content_conflict' ), true ) ) {
 				$status = 409;
 			} elseif ( in_array( $code, array( 'urlsniff_result_cleanup_failed', 'urlsniff_result_delete_failed', 'urlsniff_recheck_save_failed' ), true ) ) {
 				$status = 500;
@@ -401,9 +401,16 @@ final class Admin {
 			}
 			return $outcomes;
 		}
-		$original = (string) $post->post_content;
-		$base     = esc_url_raw( Scanner::reference_base( $post ), array( 'http', 'https' ) );
-		$pending  = array();
+		// The content the replacements are prepared from is read from the database, not from a cached post object.
+		$original = $this->fresh_post_content( $post_id );
+		if ( null === $original ) {
+			foreach ( array_keys( $entries ) as $index ) {
+				$fail( $index, __( 'The content of this post could not be read, so nothing was changed.', 'urlsniff' ) );
+			}
+			return $outcomes;
+		}
+		$base    = esc_url_raw( Scanner::reference_base( $post ), array( 'http', 'https' ) );
+		$pending = array();
 		foreach ( $entries as $index => $entry ) {
 			$stored = (string) ( $entry['row']->base_url ?? '' );
 			if ( '' !== $stored && $base !== $stored ) {
@@ -477,26 +484,12 @@ final class Admin {
 			}
 			return $outcomes;
 		}
-		global $wpdb;
-		$current = $wpdb->get_var( $wpdb->prepare( 'SELECT post_content FROM %i WHERE ID=%d', $wpdb->posts, $post_id ) );
-		if ( ! is_string( $current ) || $current !== $original ) {
+		// One conflict-safe write for the whole post: it is applied only if the stored content is still the content
+		// every replacement was prepared from.
+		$updated = $this->save_post_content_if_unchanged( $post_id, $original, $processor->get_updated_html() );
+		if ( is_wp_error( $updated ) ) {
 			foreach ( array_keys( $pending ) as $index ) {
-				$fail( $index, __( 'The content of this post changed while the replacements were being prepared, so nothing was changed. Start a new scan and review the links again.', 'urlsniff' ) );
-			}
-			return $outcomes;
-		}
-		$updated = wp_update_post(
-			wp_slash(
-				array(
-					'ID'           => $post_id,
-					'post_content' => $processor->get_updated_html(),
-				)
-			),
-			true
-		);
-		if ( is_wp_error( $updated ) || ! $updated ) {
-			foreach ( array_keys( $pending ) as $index ) {
-				$fail( $index, is_wp_error( $updated ) ? $updated->get_error_message() : __( 'The content update did not succeed.', 'urlsniff' ) );
+				$fail( $index, $updated->get_error_message() );
 			}
 			return $outcomes;
 		}
@@ -849,7 +842,12 @@ final class Admin {
 		if ( ! $post || ! current_user_can( 'edit_post', $post->ID ) || ! class_exists( '\WP_HTML_Tag_Processor' ) ) {
 			return new \WP_Error( 'urlsniff_edit_unavailable', __( 'This WordPress version cannot safely edit this content.', 'urlsniff' ) );
 		}
-		$processor = new \WP_HTML_Tag_Processor( $post->post_content );
+		// The content the edit is prepared from is read from the database, not from a cached post object.
+		$original = $this->fresh_post_content( $post->ID );
+		if ( null === $original ) {
+			return new \WP_Error( 'urlsniff_content_read_failed', __( 'The content of this post could not be read, so nothing was changed.', 'urlsniff' ) );
+		}
+		$processor = new \WP_HTML_Tag_Processor( $original );
 		$attribute = 'image' === $row->link_type ? 'src' : 'href';
 		$changed   = false;
 		// Match references exactly as the scanner resolved them: against this post's permalink.
@@ -881,19 +879,105 @@ final class Admin {
 			}
 			return new \WP_Error( 'urlsniff_link_missing', __( 'The matching link could not be found in the current content.', 'urlsniff' ) );
 		}
-		$result = wp_update_post(
-			wp_slash(
-				array(
-					'ID'           => $post->ID,
-					'post_content' => $processor->get_updated_html(),
-				)
-			),
-			true
-		);
-		if ( is_wp_error( $result ) ) {
-			return $result;
+		return $this->save_post_content_if_unchanged( $post->ID, $original, $processor->get_updated_html() );
+	}
+
+	/**
+	 * Read a post's stored content straight from the database.
+	 *
+	 * @param int $post_id Post identifier.
+	 * @return string|null Null when the content could not be read.
+	 */
+	private function fresh_post_content( $post_id ) {
+		global $wpdb;
+		$content = $wpdb->get_var( $wpdb->prepare( 'SELECT post_content FROM %i WHERE ID=%d', $wpdb->posts, absint( $post_id ) ) );
+		return is_string( $content ) ? $content : null;
+	}
+
+	/**
+	 * Save new post content only if the stored content is still the content it was prepared from.
+	 *
+	 * This is the one write path of every repair (edit URL, unlink and bulk). The write itself is WordPress's normal
+	 * wp_update_post(), so sanitising, hooks, revisions and cache handling are unchanged. The comparison with the
+	 * stored content is part of the SQL UPDATE that wp_update_post() runs (AND post_content = expected), so there is no
+	 * gap between checking and writing in which an editor save could be overwritten. When that UPDATE matches no row
+	 * because the content changed, it is not applied, wp_update_post() stops with an error before any save hook runs,
+	 * and the newer content is left untouched.
+	 *
+	 * @param int    $post_id Post identifier.
+	 * @param string $expected Stored content the new content was prepared from.
+	 * @param string $new_content New content.
+	 * @return true|\WP_Error The WP_Error code urlsniff_content_conflict means the content changed and nothing was written.
+	 */
+	private function save_post_content_if_unchanged( $post_id, $expected, $new_content ) {
+		global $wpdb;
+		$post_id  = absint( $post_id );
+		$conflict = new \WP_Error( 'urlsniff_content_conflict', __( 'The content of this post changed while the repair was being prepared, so nothing was changed and the result was kept. Reload the post, then recheck the link or start a new scan and try again.', 'urlsniff' ) );
+		/**
+		 * Fires after a repair was prepared and before it is written. Present so the automated tests can save the post
+		 * at this exact point, as a concurrent editor save would.
+		 *
+		 * @param int $post_id Post identifier.
+		 */
+		do_action( 'urlsniff_before_content_save', $post_id );
+		$current = $this->fresh_post_content( $post_id );
+		if ( null === $current ) {
+			return new \WP_Error( 'urlsniff_content_read_failed', __( 'The content of this post could not be read, so nothing was changed.', 'urlsniff' ) );
 		}
-		return $result ? true : new \WP_Error( 'urlsniff_content_update_failed', __( 'The content update did not succeed.', 'urlsniff' ) );
+		if ( $current !== $expected ) {
+			return $conflict;
+		}
+		$head         = 'UPDATE `' . $wpdb->posts . '` SET ';
+		$tail         = ' WHERE `ID` = ' . $post_id;
+		$running      = false;
+		$guarded      = false;
+		$conflict_hit = false;
+		$guard        = static function ( $query ) use ( $wpdb, $post_id, $head, $tail, $expected, &$running, &$guarded, &$conflict_hit ) {
+			if ( $running || $guarded || ! is_string( $query ) || 0 !== strpos( $query, $head ) || false === strpos( $query, '`post_content` = ' ) || substr( $query, -strlen( $tail ) ) !== $tail ) {
+				return $query;
+			}
+			// This is the UPDATE wp_update_post() runs for the post. Run it with the content condition added.
+			$guarded = true;
+			$running = true;
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- $query is dynamically generated by wp_update_post(); appending the separately prepared condition is the existing SQL behavior.
+			$affected = $wpdb->query( $query . $wpdb->prepare( ' AND `post_content` = %s', $expected ) );
+			$running  = false;
+			if ( false === $affected ) {
+				$conflict_hit = true;
+				return '';
+			}
+			if ( 0 === $affected ) {
+				// No row matched, or the row was already identical; only a content difference is a conflict.
+				$stored = $wpdb->get_var( $wpdb->prepare( 'SELECT post_content FROM %i WHERE ID=%d', $wpdb->posts, $post_id ) );
+				if ( $stored !== $expected ) {
+					$conflict_hit = true;
+					return '';
+				}
+			}
+			// The write is done; give WordPress a harmless statement so it carries on with its normal save steps.
+			return 'SELECT 1';
+		};
+		add_filter( 'query', $guard );
+		try {
+			$updated = wp_update_post(
+				wp_slash(
+					array(
+						'ID'           => $post_id,
+						'post_content' => $new_content,
+					)
+				),
+				true
+			);
+		} finally {
+			remove_filter( 'query', $guard );
+		}
+		if ( $conflict_hit ) {
+			return $conflict;
+		}
+		if ( is_wp_error( $updated ) ) {
+			return $updated;
+		}
+		return $updated ? true : new \WP_Error( 'urlsniff_content_update_failed', __( 'The content update did not succeed.', 'urlsniff' ) );
 	}
 	/**
 	 * Delete one result row.
@@ -1041,6 +1125,10 @@ final class Admin {
 			if ( $schedule_error ) :
 				?>
 				<div class="notice notice-error"><p><?php echo esc_html( $schedule_error ); ?></p></div><?php endif; ?>
+			<?php
+			if ( ! empty( $progress['replace_error'] ) ) :
+				?>
+				<div class="notice notice-error"><p><?php echo esc_html( $progress['replace_error'] ); ?></p></div><?php endif; ?>
 			<?php
 			$this->render_header(
 				array(
@@ -1577,30 +1665,88 @@ endforeach; if ( empty( $history['rows'] ) ) :
 			wp_die( esc_html__( 'You are not allowed to do that.', 'urlsniff' ), 403 );
 		}
 		check_admin_referer( 'urlsniff_export' );
-		// The snapshot is built in a temporary stream under the scan lock and only sent once it is complete and the
-		// lock is confirmed to still be owned. A failure therefore never leaves a truncated download or an error page
-		// inside the CSV, and a slow download does not keep the scan lock.
-		$buffer = fopen( 'php://temp/maxmemory:4194304', 'w+' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Temporary stream holding the export until it is complete.
-		$result = $this->export_csv_to( $buffer );
-		if ( is_wp_error( $result ) ) {
-			fclose( $buffer ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the temporary stream opened above.
-			if ( 'urlsniff_scan_active' === $result->get_error_code() ) {
+		// The snapshot is built in a temporary stream under the scan lock and only sent once it is complete, verified
+		// and the lock is confirmed to still be owned. A failure therefore never produces a truncated download or an
+		// error page inside the CSV, and a slow download does not keep the scan lock.
+		$prepared = $this->prepare_csv_download();
+		if ( is_wp_error( $prepared ) ) {
+			$code = $prepared->get_error_code();
+			if ( 'urlsniff_scan_active' === $code ) {
 				wp_die( esc_html__( 'CSV export is available after the current scan finishes.', 'urlsniff' ), '', array( 'response' => 409 ) );
 			}
-			if ( 'urlsniff_scan_busy' === $result->get_error_code() ) {
+			if ( 'urlsniff_scan_busy' === $code ) {
 				wp_die( esc_html__( 'UrlSniff is busy with another operation. Please try the export again shortly.', 'urlsniff' ), '', array( 'response' => 409 ) );
 			}
-			wp_die( esc_html( $result->get_error_message() ), '', array( 'response' => 500 ) );
+			wp_die( esc_html( $prepared->get_error_message() ), '', array( 'response' => 500 ) );
+		}
+		$this->send_csv_download( $prepared['buffer'], $prepared['bytes'] );
+		exit;
+	}
+
+	/**
+	 * Build the complete CSV of the current audit in a temporary stream and verify it.
+	 *
+	 * @return array{buffer:resource,bytes:int}|\WP_Error The stream (positioned at its end) and its size in bytes, or an error. Nothing is returned for an incomplete file.
+	 */
+	public function prepare_csv_download() {
+		/**
+		 * Filters the temporary stream the CSV is built in. Return a writable stream resource to replace it, or false to
+		 * simulate unavailable temporary storage. Present so the automated tests can simulate failing storage.
+		 *
+		 * @param resource|false|null $buffer Null to use the default temporary stream.
+		 */
+		$buffer = apply_filters( 'urlsniff_csv_buffer', null );
+		if ( null === $buffer ) {
+			$buffer = fopen( 'php://temp/maxmemory:4194304', 'w+' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Temporary stream holding the export until it is complete.
+		}
+		if ( ! is_resource( $buffer ) ) {
+			return new \WP_Error( 'urlsniff_csv_temp_failed', __( 'The CSV export could not be created because temporary storage is unavailable.', 'urlsniff' ) );
+		}
+		$bytes  = 0;
+		$result = $this->export_csv_to( $buffer, $bytes );
+		if ( ! is_wp_error( $result ) ) {
+			// The completed buffer must hold exactly the bytes that were written to it.
+			$flushed = fflush( $buffer );
+			$stat    = fstat( $buffer );
+			if ( ! $flushed || ! is_array( $stat ) || (int) $stat['size'] !== $bytes ) {
+				$result = new \WP_Error( 'urlsniff_csv_incomplete', __( 'The CSV export could not be completed, so no file was created. Please try again.', 'urlsniff' ) );
+			}
+		}
+		if ( is_wp_error( $result ) ) {
+			fclose( $buffer ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Discards the incomplete temporary stream.
+			return $result;
+		}
+		return array(
+			'buffer' => $buffer,
+			'bytes'  => $bytes,
+		);
+	}
+
+	/**
+	 * Send a verified CSV buffer as a download. Never returns an error page after the headers were sent.
+	 *
+	 * @param resource $buffer Complete CSV stream.
+	 * @param int      $bytes Size of the CSV in bytes.
+	 * @return void
+	 */
+	private function send_csv_download( $buffer, $bytes ) {
+		// Everything that can fail before the first header is checked first, so a failure is still a proper error page.
+		$output = fopen( 'php://output', 'w' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- HTTP output stream for the download.
+		if ( ! $output || ! rewind( $buffer ) ) {
+			fclose( $buffer ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the temporary stream.
+			wp_die( esc_html__( 'The CSV export could not be sent. Please try again.', 'urlsniff' ), '', array( 'response' => 500 ) );
 		}
 		nocache_headers();
 		header( 'Content-Type: text/csv; charset=utf-8' );
 		header( 'Content-Disposition: attachment; filename=urlsniff-results-' . gmdate( 'Y-m-d' ) . '.csv' );
-		$output = fopen( 'php://output', 'w' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- HTTP output stream for the download.
-		rewind( $buffer );
+		if ( ! ini_get( 'zlib.output_compression' ) ) {
+			// With the exact length announced, a transfer that stops early is reported by the browser as a failed
+			// download instead of being saved as a complete-looking file.
+			header( 'Content-Length: ' . (int) $bytes );
+		}
 		stream_copy_to_stream( $buffer, $output );
 		fclose( $output ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the php://output stream opened above; WP_Filesystem does not apply to HTTP output.
-		fclose( $buffer ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the temporary stream opened above.
-		exit;
+		fclose( $buffer ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the temporary stream.
 	}
 
 	/**
@@ -1613,17 +1759,18 @@ endforeach; if ( empty( $history['rows'] ) ) :
 	 * caller must discard what was written.
 	 *
 	 * @param resource $output Writable stream.
-	 * @return true|\WP_Error Error when a scan is running, the lock is busy or lost, or a read failed.
+	 * @param int      $bytes Receives the number of bytes written to the stream.
+	 * @return true|\WP_Error Error when a scan is running, the lock is busy or lost, a read failed or a write failed.
 	 */
-	public function export_csv_to( $output ) {
+	public function export_csv_to( $output, &$bytes = 0 ) {
 		return Scanner::instance()->when_idle(
-			function ( $lock ) use ( $output ) {
+			function ( $lock ) use ( $output, &$bytes ) {
 				global $wpdb;
 				$max_id = $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(id) FROM %i', Database::table_name() ) );
 				if ( null === $max_id && '' !== $wpdb->last_error ) {
 					return new \WP_Error( 'urlsniff_csv_read_failed', __( 'The results could not be read, so the CSV export was not created.', 'urlsniff' ) );
 				}
-				return $this->write_csv( $output, (int) $max_id, $lock );
+				return $this->write_csv( $output, (int) $max_id, $lock, $bytes );
 			}
 		);
 	}
@@ -1634,15 +1781,21 @@ endforeach; if ( empty( $history['rows'] ) ) :
 	 * @param resource $output Writable stream.
 	 * @param int|null $max_id Highest result ID that belongs to the snapshot, or null for no upper bound.
 	 * @param string   $lock Lock value held by the export.
+	 * @param int      $bytes Receives the number of bytes written.
 	 * @return true|\WP_Error
 	 */
-	private function write_csv( $output, $max_id, $lock ) {
+	private function write_csv( $output, $max_id, $lock, &$bytes = 0 ) {
 		global $wpdb;
 		$lost = new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'The CSV export stopped because it no longer owns the scan lock, so it was not created.', 'urlsniff' ) );
 		if ( ! Scanner::instance()->refresh_lock( $lock ) ) {
 			return $lost;
 		}
-		fputcsv( $output, array( 'URL', 'Final URL', 'Content', 'Post ID', 'Type', 'HTTP status', 'Result', 'Error', 'Checked at (UTC)' ), ',', '"', '' );
+		$write_failed = new \WP_Error( 'urlsniff_csv_write_failed', __( 'The CSV export could not be written, so no file was created. Please try again.', 'urlsniff' ) );
+		$written      = fputcsv( $output, array( 'URL', 'Final URL', 'Content', 'Post ID', 'Type', 'HTTP status', 'Result', 'Error', 'Checked at (UTC)' ), ',', '"', '' );
+		if ( false === $written ) {
+			return $write_failed;
+		}
+		$bytes   = $written;
 		$last_id = 0;
 		do {
 			if ( ! Scanner::instance()->refresh_lock( $lock ) ) {
@@ -1665,7 +1818,11 @@ endforeach; if ( empty( $history['rows'] ) ) :
 			}
 			foreach ( $rows as $row ) {
 				$last_id = absint( $row['id'] );
-				fputcsv( $output, array_map( array( $this, 'csv_safe' ), array( $row['url'], $row['final_url'], $row['post_title'], $row['post_id'], $row['link_type'], $row['status_code'], $row['status'], $row['error'], $row['checked_at'] ) ), ',', '"', '' );
+				$written = fputcsv( $output, array_map( array( $this, 'csv_safe' ), array( $row['url'], $row['final_url'], $row['post_title'], $row['post_id'], $row['link_type'], $row['status_code'], $row['status'], $row['error'], $row['checked_at'] ) ), ',', '"', '' );
+				if ( false === $written ) {
+					return $write_failed;
+				}
+				$bytes += $written;
 			}
 			$row_count = count( $rows );
 			/**

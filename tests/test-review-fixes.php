@@ -905,13 +905,13 @@ class UrlSniff_Review_Fixes_Test extends WP_Ajax_UnitTestCase {
 		$this->assertNotWPError( $retry );
 		$this->assertNotSame( 'old-active-scan', $retry['scan_id'] );
 		$this->assertTrue( $retry['active'] );
-		$this->assertSame( 0, $this->result_count(), 'The previous results are replaced only once the new scan has started.' );
+		$this->assertSame( 1, $this->result_count(), 'The previous results are replaced only once the first worker has passed its prerequisites.' );
 		$this->assertFalse( wp_next_scheduled( Scanner::BATCH_HOOK, array( 'old-active-scan' ) ) );
 		$this->assertNotFalse( wp_next_scheduled( Scanner::BATCH_HOOK, array( $retry['scan_id'] ) ) );
 		$this->assertSame( 'interrupted', Database::get_scan_history()[0]['status'] );
 
 		Scanner::instance()->process_batch( 'old-active-scan' );
-		$this->assertSame( 0, $this->result_count(), 'A batch of the replaced scan writes nothing.' );
+		$this->assertSame( 1, $this->result_count(), 'A batch of the replaced scan writes and clears nothing.' );
 		$this->assertSame( $retry['scan_id'], get_option( Scanner::STATE_OPTION )['scan_id'] );
 
 		$state = $this->run_scan( $retry['scan_id'] );

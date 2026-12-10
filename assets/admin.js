@@ -128,6 +128,7 @@
 		if (state.history_error) setMessage(state.history_error);
 		else if (state.schedule_error) setMessage(state.schedule_error);
 		else if (state.status === 'interrupted' && state.error) setMessage(state.error);
+		else if (state.replace_error) setMessage(state.replace_error);
 		const exportLink = document.querySelector('.urlsniff-export');
 		if (exportLink) {
 			if (state.active) {
