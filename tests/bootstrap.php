@@ -26,4 +26,21 @@ tests_add_filter(
 		require dirname( __DIR__ ) . '/urlsniff.php';
 	}
 );
+// AJAX requests fire admin_init, which makes WordPress core ask api.wordpress.org about core, plugin and theme
+// updates whenever the update transients are missing or stale. The test library rolls transients back after every
+// test, so without this each AJAX test waited for real network requests (seconds each, and they fail offline).
+// Which tests paid for them used to depend on test order, because DDL in an earlier test commits a fresh transient.
+tests_add_filter(
+	'pre_http_request',
+	static function ( $preempt, $args, $url ) {
+		unset( $args );
+		$host = (string) wp_parse_url( $url, PHP_URL_HOST );
+		if ( 'wordpress.org' === $host || str_ends_with( $host, '.wordpress.org' ) ) {
+			return new WP_Error( 'urlsniff_tests_no_network', 'Outbound WordPress.org requests are disabled in the UrlSniff test suite.' );
+		}
+		return $preempt;
+	},
+	1,
+	3
+);
 require $urlsniff_tests_dir . '/includes/bootstrap.php';

@@ -755,7 +755,14 @@ class UrlSniff_Plugin_Test extends WP_UnitTestCase {
 		$this->assertFalse( get_option( 'urlsniff_deactivation_requested' ) );
 		$this->assertNotSame( \UrlSniff\Database::history_table_name(), $history_table );
 		$this->assertNotSame( \UrlSniff\Database::table_name(), $results_table );
-		// Recreate the tables so later tests in the suite still have them.
-		\UrlSniff\Database::activate();
+		// Recreate the real tables, as the plugin load did, so later tests find the original state. With the WordPress
+		// test case's rewrite active they would come back as TEMPORARY tables, which SHOW TABLES cannot see, and
+		// several tests would then pass or fail depending on the order in which the suite runs.
+		remove_filter( 'query', array( $this, '_create_temporary_tables' ) );
+		try {
+			\UrlSniff\Database::activate();
+		} finally {
+			add_filter( 'query', array( $this, '_create_temporary_tables' ) );
+		}
 	}
 }

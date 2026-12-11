@@ -1529,29 +1529,54 @@ final class Scanner {
 	 *
 	 * The lock value is "token|acquired|ttl"; values written by earlier versions ("token|acquired") use LOCK_TTL.
 	 *
+	 * The lock row is created with one INSERT IGNORE, so exactly one request can create it. add_option() is not used:
+	 * it falls back to INSERT ... ON DUPLICATE KEY UPDATE and skips its existence check while the "option does not
+	 * exist" cache entry is stale, which lets a second request silently replace a lock that is held. The current lock
+	 * is read from the database, never from the option cache.
+	 *
 	 * @param int $ttl Seconds after which another request may take over this lock.
 	 * @return string|\WP_Error
 	 */
 	private function acquire_lock( $ttl = self::LOCK_TTL ) {
+		global $wpdb;
 		$ttl = max( 1, min( self::LOCK_TTL, absint( $ttl ) ) );
 		for ( $attempt = 0; $attempt < 2; $attempt++ ) {
-			$lock = wp_generate_uuid4() . '|' . time() . '|' . $ttl;
-			if ( add_option( self::LOCK_OPTION, $lock, '', false ) ) {
+			$lock     = wp_generate_uuid4() . '|' . time() . '|' . $ttl;
+			$inserted = $wpdb->query( $wpdb->prepare( 'INSERT IGNORE INTO %i (option_name,option_value,autoload) VALUES (%s,%s,%s)', $wpdb->options, self::LOCK_OPTION, $lock, 'no' ) );
+			self::forget_lock_cache();
+			if ( 1 === (int) $inserted ) {
 				return $lock;
 			}
-			$current  = get_option( self::LOCK_OPTION, '' );
-			$parts    = explode( '|', (string) $current );
+			$current = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name=%s', $wpdb->options, self::LOCK_OPTION ) );
+			if ( ! is_string( $current ) ) {
+				// The lock was released between the two statements (or the insert failed): try once more.
+				continue;
+			}
+			$parts    = explode( '|', $current );
 			$held_ttl = 3 === count( $parts ) ? max( 1, absint( $parts[2] ) ) : self::LOCK_TTL;
 			if ( ! in_array( count( $parts ), array( 2, 3 ), true ) || time() - absint( $parts[1] ) <= $held_ttl ) {
 				return new \WP_Error( 'urlsniff_scan_busy', __( 'A scan is already being updated. Please try again shortly.', 'urlsniff' ) );
 			}
-			global $wpdb;
-			$deleted = $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name=%s AND option_value=%s", self::LOCK_OPTION, maybe_serialize( $current ) ) );
-			if ( $deleted ) {
-				wp_cache_delete( self::LOCK_OPTION, 'options' );
-			}
+			// The lease expired: remove exactly that value, then try again. If another request took it over first,
+			// the value no longer matches and nothing is deleted.
+			$wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE option_name=%s AND option_value=%s', $wpdb->options, self::LOCK_OPTION, $current ) );
+			self::forget_lock_cache();
 		}
 		return new \WP_Error( 'urlsniff_scan_busy', __( 'A scan is already being updated. Please try again shortly.', 'urlsniff' ) );
+	}
+
+	/**
+	 * Drop cached copies of the scan lock, including a cached "option does not exist" marker.
+	 *
+	 * @return void
+	 */
+	private static function forget_lock_cache() {
+		wp_cache_delete( self::LOCK_OPTION, 'options' );
+		$notoptions = wp_cache_get( 'notoptions', 'options' );
+		if ( is_array( $notoptions ) && isset( $notoptions[ self::LOCK_OPTION ] ) ) {
+			unset( $notoptions[ self::LOCK_OPTION ] );
+			wp_cache_set( 'notoptions', $notoptions, 'options' );
+		}
 	}
 
 	/**
@@ -1564,6 +1589,6 @@ final class Scanner {
 		global $wpdb;
 		// Matched by token, so a lock this request no longer holds (taken over after expiry) is never released.
 		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name=%s AND option_value LIKE %s", self::LOCK_OPTION, $wpdb->esc_like( Database::lock_token( $lock ) ) . '|%' ) );
-		wp_cache_delete( self::LOCK_OPTION, 'options' );
+		self::forget_lock_cache();
 	}
 }

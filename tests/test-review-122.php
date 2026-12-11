@@ -26,6 +26,13 @@ class UrlSniff_Review_122_Test extends WP_Ajax_UnitTestCase {
 	private $original_time_limit = '';
 
 	/**
+	 * REQUEST_TIME_FLOAT before the test, restored afterwards.
+	 *
+	 * @var mixed
+	 */
+	private $original_request_time = null;
+
+	/**
 	 * Number of save_post runs for the repaired post since the counter was reset.
 	 *
 	 * @var int
@@ -48,8 +55,12 @@ class UrlSniff_Review_122_Test extends WP_Ajax_UnitTestCase {
 		parent::set_up();
 		global $wpdb;
 		$this->original_time_limit = (string) ini_get( 'max_execution_time' );
-		$this->save_hooks          = 0;
-		$this->watched_post        = 0;
+		// The scanner measures its time budget from the start of the request. Every real request starts fresh, but this
+		// test process keeps running, so give each test a fresh start instead of depending on the age of the process.
+		$this->original_request_time   = $_SERVER['REQUEST_TIME_FLOAT'] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Test-only save of the server variable that tear_down() restores.
+		$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true );
+		$this->save_hooks              = 0;
+		$this->watched_post            = 0;
 		update_option( 'home', 'http://example.org' );
 		update_option( 'siteurl', 'http://example.org' );
 		Database::activate();
@@ -79,6 +90,11 @@ class UrlSniff_Review_122_Test extends WP_Ajax_UnitTestCase {
 	public function tear_down() {
 		set_time_limit( (int) $this->original_time_limit );
 		wp_unschedule_hook( Scanner::BATCH_HOOK );
+		if ( null === $this->original_request_time ) {
+			unset( $_SERVER['REQUEST_TIME_FLOAT'] );
+		} else {
+			$_SERVER['REQUEST_TIME_FLOAT'] = $this->original_request_time;
+		}
 		UrlSniff_Failing_Stream::unregister();
 		parent::tear_down();
 	}
@@ -100,10 +116,18 @@ class UrlSniff_Review_122_Test extends WP_Ajax_UnitTestCase {
 	 *
 	 * @param string $action Action name without the prefix.
 	 * @param array  $post Extra POST values.
+	 * @param bool   $filtered Act as a user without unfiltered_html (a regular multisite site administrator).
 	 * @return array
 	 */
-	private function ajax( $action, $post = array() ) {
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+	private function ajax( $action, $post = array(), $filtered = false ) {
+		$user = self::factory()->user->create( array( 'role' => 'administrator' ) );
+		// A single-site administrator has unfiltered_html, so the saved content is exactly what the plugin wrote. On multisite only a
+		// super admin has it; a regular site administrator's saves are normalised by WordPress core (kses), which is covered by
+		// a separate multisite test. Pass $filtered = true to act as that regular site administrator.
+		if ( is_multisite() && ! $filtered ) {
+			grant_super_admin( $user );
+		}
+		wp_set_current_user( $user );
 		$_POST    = array_merge( array( 'nonce' => wp_create_nonce( 'urlsniff_action' ) ), $post );
 		$_REQUEST = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Test helper: the plugin verifies the nonce.
 
@@ -911,6 +935,43 @@ class UrlSniff_Review_122_Test extends WP_Ajax_UnitTestCase {
 	}
 
 	/**
+	 * On multisite a regular site administrator has no unfiltered_html capability, so WordPress core (kses) normalises
+	 * what they save. Repairs go through the normal WordPress save, so they are filtered exactly like any other edit by
+	 * that user (an attribute-less "<a >" becomes "<a>"), while the repaired links themselves are unchanged. A super
+	 * admin, like a single-site administrator, keeps the content exactly as the plugin wrote it.
+	 *
+	 * @group ms-required
+	 *
+	 * @return void
+	 */
+	public function test_regular_multisite_administrator_repairs_are_filtered_by_wordpress() {
+		if ( ! is_multisite() ) {
+			$this->markTestSkipped( 'Requires multisite (run with WP_MULTISITE=1).' );
+		}
+		$fixture = $this->repair_fixture();
+
+		$edit = $this->ajax(
+			'edit_url',
+			array(
+				'id'  => (string) $fixture['a'],
+				'url' => 'https://fixed.example/x',
+			),
+			true
+		);
+		$this->assertTrue( $edit['success'], wp_json_encode( $edit ) );
+		$this->assertFalse( current_user_can( 'unfiltered_html' ), 'A regular site administrator has no unfiltered_html on multisite.' );
+		$this->assertSame( '<p>Intro</p><a href="https://fixed.example/x">First</a> <a href="https://b.example/x">Second</a>', $this->stored_content( $fixture['post'] ), 'Edit URL changes only the link.' );
+
+		$unlink = $this->ajax( 'unlink', array( 'id' => (string) $fixture['b'] ), true );
+		$this->assertTrue( $unlink['success'], wp_json_encode( $unlink ) );
+		$unfiltered = '<p>Intro</p><a href="https://fixed.example/x">First</a> <a >Second</a>';
+		$this->assertNotSame( $unfiltered, $this->stored_content( $fixture['post'] ), 'The save was filtered by WordPress.' );
+		$this->assertSame( wp_kses_post( $unfiltered ), $this->stored_content( $fixture['post'] ), 'The stored content is exactly what core filtering makes of the repaired content.' );
+		$this->assertSame( '<p>Intro</p><a href="https://fixed.example/x">First</a> <a>Second</a>', $this->stored_content( $fixture['post'] ) );
+		$this->assertSame( 0, $this->result_count(), 'Both repaired results were cleared.' );
+	}
+
+	/**
 	 * Without a concurrent save, all three repairs still work through the normal WordPress save: hooks run once,
 	 * the post cache is fresh, and only the repaired results are cleared.
 	 *
@@ -993,11 +1054,11 @@ class UrlSniff_Review_122_Test extends WP_Ajax_UnitTestCase {
 		$readme    = file_get_contents( $root . '/readme.txt' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		$guide     = file_get_contents( $root . '/USER-GUIDE.md' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		$changelog = file_get_contents( $root . '/changelog.md' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
-		$this->assertSame( '1.2.2', URLSNIFF_VERSION );
-		$this->assertStringContainsString( 'Stable tag: 1.2.2', $readme );
-		$this->assertStringContainsString( '= 1.2.2 =', $readme );
-		$this->assertStringContainsString( '## 1.2.2', $changelog );
-		$this->assertStringContainsString( 'Version: 1.2.2', (string) file_get_contents( $root . '/urlsniff.php' ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+		$this->assertSame( '1.2.3', URLSNIFF_VERSION );
+		$this->assertStringContainsString( 'Stable tag: 1.2.3', $readme );
+		$this->assertStringContainsString( '= 1.2.3 =', $readme );
+		$this->assertStringContainsString( '## 1.2.3', $changelog );
+		$this->assertStringContainsString( 'Version: 1.2.3', (string) file_get_contents( $root . '/urlsniff.php' ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 
 		$description = substr( $readme, (int) strpos( $readme, '== Description ==' ), (int) strpos( $readme, '== Requirements ==' ) - (int) strpos( $readme, '== Description ==' ) );
 		foreach ( array(
@@ -1025,8 +1086,8 @@ class UrlSniff_Review_122_Test extends WP_Ajax_UnitTestCase {
 			$this->assertStringContainsString( $phrase, $description, $phrase );
 		}
 		foreach ( array( $readme, $guide ) as $text ) {
-			$this->assertStringContainsString( 'urlsniff-1.2.2.zip', $text );
-			$this->assertStringNotContainsString( 'urlsniff-1.2.1.zip', $text );
+			$this->assertStringContainsString( 'urlsniff-1.2.3.zip', $text );
+			$this->assertStringNotContainsString( 'urlsniff-1.2.2.zip', $text );
 			$this->assertStringContainsString( 'max_execution_time', $text );
 		}
 		$this->assertStringContainsString( 'does not overwrite that newer version', $guide );

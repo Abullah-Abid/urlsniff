@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.3
+
+- Fix: the scan lock is created with a single atomic INSERT IGNORE and read back from the database, never from the option cache. Previously a request whose cached "option does not exist" marker was stale could silently overwrite a lock that another request held (add_option() falls back to ON DUPLICATE KEY UPDATE), so two workers could believe they owned the scan. Every state and result write was already conditional on the lock token, so the displaced worker stopped at its next write; the lock itself is now exclusive.
+- Fix: uninstalling UrlSniff from a multisite network now removes its tables, options and scheduled events from every site, not only from the site the uninstall ran on.
+- Fix: the build script falls back to Python's zipfile module when `zip` is not installed (for example Git Bash on Windows), so the release package can be built on any system.
+- Tests: regression tests for the atomic scan lock, multisite uninstall (tables, options, transients and scheduled events of every site, with unrelated data kept), RFC 3986 relative-URL resolution and filtered multisite repairs. The suite no longer makes network requests to WordPress.org and no longer depends on test order.
+
 ## 1.2.2
 
 - Fix: a replacement scan no longer deletes the previous audit before the background worker is ready. The new scan is staged first; the previous results, dashboard and CSV export stay in place until the first worker has passed its own prerequisites (including its own PHP execution limit, which can differ from the admin request limit) and only then commits the replacement under the scan lock. If the worker cannot run, the previous audit is restored, the reason is shown and a later scan works normally.

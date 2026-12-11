@@ -1,6 +1,6 @@
 # UrlSniff User Guide
 
-UrlSniff 1.2.2 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.2.2.
+UrlSniff 1.2.3 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.2.2.
 
 **What UrlSniff keeps.** UrlSniff keeps one detailed audit, the current audit: the results of the most recent scan, with their row actions, bulk fixes and CSV export. It does not keep earlier detailed results; starting a new scan replaces them. What it keeps from earlier scans is a summary (status, dates, post and result counts, broken and error counts) on the Scan History page.
 
@@ -53,7 +53,7 @@ Editing after a post moves: each result remembers the post address its relative 
 
 ## What is in the ZIP file
 
-The release ZIP (`urlsniff-1.2.2.zip`) contains a single `urlsniff` folder with the plugin: `urlsniff.php`, `uninstall.php`, the `includes` and `assets` folders, `readme.txt`, this `USER-GUIDE.md`, `CHANGELOG.md` and the `LICENSE`. It contains no development files, test files or third-party libraries, so it can be uploaded to WordPress as it is.
+The release ZIP (`urlsniff-1.2.3.zip`) contains a single `urlsniff` folder with the plugin: `urlsniff.php`, `uninstall.php`, the `includes` and `assets` folders, `readme.txt`, this `USER-GUIDE.md`, `CHANGELOG.md` and the `LICENSE`. It contains no development files, test files or third-party libraries, so it can be uploaded to WordPress as it is.
 
 ## Install and activate UrlSniff
 

@@ -24,6 +24,13 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 	private $original_time_limit = '';
 
 	/**
+	 * REQUEST_TIME_FLOAT before the test, restored afterwards.
+	 *
+	 * @var mixed
+	 */
+	private $original_request_time = null;
+
+	/**
 	 * Number of post updates seen by the counting filter.
 	 *
 	 * @var int
@@ -39,7 +46,11 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 		parent::set_up();
 		global $wpdb;
 		$this->original_time_limit = (string) ini_get( 'max_execution_time' );
-		$this->post_updates        = 0;
+		// The scanner measures its time budget from the start of the request. Every real request starts fresh, but this
+		// test process keeps running, so give each test a fresh start instead of depending on the age of the process.
+		$this->original_request_time   = $_SERVER['REQUEST_TIME_FLOAT'] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Test-only save of the server variable that tear_down() restores.
+		$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true );
+		$this->post_updates            = 0;
 		update_option( 'home', 'http://example.org' );
 		update_option( 'siteurl', 'http://example.org' );
 		Database::activate();
@@ -60,6 +71,11 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 	public function tear_down() {
 		set_time_limit( (int) $this->original_time_limit );
 		wp_unschedule_hook( Scanner::BATCH_HOOK );
+		if ( null === $this->original_request_time ) {
+			unset( $_SERVER['REQUEST_TIME_FLOAT'] );
+		} else {
+			$_SERVER['REQUEST_TIME_FLOAT'] = $this->original_request_time;
+		}
 		parent::tear_down();
 	}
 
@@ -957,12 +973,12 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 		$guide     = file_get_contents( $root . '/USER-GUIDE.md' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		$readme    = file_get_contents( $root . '/readme.txt' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		$changelog = file_get_contents( $root . '/changelog.md' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
-		$this->assertSame( '1.2.2', URLSNIFF_VERSION );
-		$this->assertStringContainsString( 'Stable tag: 1.2.2', $readme );
-		$this->assertStringContainsString( 'UrlSniff 1.2.2', $guide );
-		$this->assertStringContainsString( '## 1.2.2', $changelog );
+		$this->assertSame( '1.2.3', URLSNIFF_VERSION );
+		$this->assertStringContainsString( 'Stable tag: 1.2.3', $readme );
+		$this->assertStringContainsString( 'UrlSniff 1.2.3', $guide );
+		$this->assertStringContainsString( '## 1.2.3', $changelog );
 		$this->assertStringContainsString( '## 1.2.1', $changelog );
-		$this->assertStringContainsString( '= 1.2.2 =', $readme );
+		$this->assertStringContainsString( '= 1.2.3 =', $readme );
 		$this->assertStringContainsString( '= 1.2.1 =', $readme );
 		foreach ( array( $guide, $readme ) as $text ) {
 			$this->assertStringContainsString( 'summary', $text );
@@ -971,7 +987,7 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 			$this->assertStringContainsString( 'root-relative', $text );
 		}
 		$this->assertStringContainsString( 'does not keep earlier detailed results', $guide );
-		$this->assertStringContainsString( 'urlsniff-1.2.2.zip', $guide );
+		$this->assertStringContainsString( 'urlsniff-1.2.3.zip', $guide );
 		$this->assertStringContainsString( 'different schemes, hosts or ports', $guide );
 		$this->assertStringContainsString( 'other non-conflicting replacements for that post can still apply', $guide );
 		// The 1.2.0 entry is consolidated: no entry contradicts or "corrects" another one.

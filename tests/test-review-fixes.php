@@ -183,10 +183,18 @@ class UrlSniff_Review_Fixes_Test extends WP_Ajax_UnitTestCase {
 	 *
 	 * @param string $action Action name without the prefix.
 	 * @param array  $post Extra POST values.
+	 * @param bool   $filtered Act as a user without unfiltered_html (a regular multisite site administrator).
 	 * @return array
 	 */
-	private function ajax( $action, $post = array() ) {
-		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+	private function ajax( $action, $post = array(), $filtered = false ) {
+		$user = self::factory()->user->create( array( 'role' => 'administrator' ) );
+		// A single-site administrator has unfiltered_html, so the saved content is exactly what the plugin wrote. On multisite only a
+		// super admin has it; a regular site administrator's saves are normalised by WordPress core (kses), which is covered by
+		// a separate multisite test. Pass $filtered = true to act as that regular site administrator.
+		if ( is_multisite() && ! $filtered ) {
+			grant_super_admin( $user );
+		}
+		wp_set_current_user( $user );
 		$_POST    = array_merge( array( 'nonce' => wp_create_nonce( 'urlsniff_action' ) ), $post );
 		$_REQUEST = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Test helper: the plugin verifies the nonce.
 
