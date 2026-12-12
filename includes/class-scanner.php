@@ -1500,7 +1500,6 @@ final class Scanner {
 			// A replacement scan is staged but has not committed: the previous audit still owns the current results.
 			'pending_commit' => ! empty( $state['active'] ) && ! empty( $state['pending_commit'] ),
 		);
-
 	}
 
 	/**

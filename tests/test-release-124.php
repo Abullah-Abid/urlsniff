@@ -460,7 +460,7 @@ class UrlSniff_Release_124_Test extends WP_Ajax_UnitTestCase {
 	 * @return void
 	 */
 	public function test_uncontended_repair_still_works() {
-		$fixture = $this->repair_fixture();
+		$fixture  = $this->repair_fixture();
 		$response = $this->ajax(
 			'edit_url',
 			array(
