@@ -21,13 +21,17 @@
 	let menuReturnRow = null;
 	let actionDialogOpen = false;
 	const recheckingIds = new Set();
+	// Every user-facing string comes from the translated urlsniffConfig.strings; there are no English fallbacks here.
+	const text = (key) => String(config.strings[key] ?? '');
+	const format = (key, ...values) => text(key).replace(/%(?:(\d+)\$)?s/g, (match, position) => String(values[(position ? Number(position) : 1) - 1] ?? '')).replace(/%%/g, '%');
+	const statusText = (status) => ({ ok: text('statusOk'), broken: text('statusBroken'), error: text('statusError'), blocked: text('statusBlocked'), redirect_error: text('statusRedirectError'), completed: text('statusCompleted'), interrupted: text('statusInterrupted') }[status] || String(status).replace(/_/g, ' '));
 	const request = async (action, values = {}) => {
 		const body = new URLSearchParams({ action: 'urlsniff_' + action, nonce: config.nonce, ...values });
 		const response = await fetch(config.ajaxUrl, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body });
 		let data;
-		try { data = await response.json(); } catch (error) { throw new Error('The server returned an unreadable response.'); }
+		try { data = await response.json(); } catch (error) { throw new Error(text('unreadableResponse')); }
 		if (!response.ok || !data.success) {
-			const error = new Error(data.data?.message || 'Request failed.');
+			const error = new Error(data.data?.message || text('requestFailed'));
 			error.code = data.data?.code || '';
 			throw error;
 		}
@@ -113,11 +117,11 @@
 			else progress.removeAttribute('value');
 		}
 		const labels = {
-			ready: 'Ready to scan',
-			preparing: 'Preparing scan',
-			scanning: `Scanning ${done} of ${total} posts${Number.isFinite(percent) ? ` (${percent}%)` : ''}`,
-			completed: total ? `Completed · ${done} of ${total} posts` : 'Completed · no content to scan',
-			interrupted: `Scan interrupted · ${done} of ${total} posts completed`
+			ready: text('readyToScan'),
+			preparing: text('preparingScan'),
+			scanning: Number.isFinite(percent) ? format('scanningProgressPercent', done, total, percent) : format('scanningProgress', done, total),
+			completed: total ? format('completedProgress', done, total) : text('completedNoContent'),
+			interrupted: format('interruptedProgress', done, total)
 		};
 		label.textContent = labels[state.status] || labels.ready;
 		const latestMeta = document.querySelector('.urlsniff-latest-meta');
@@ -131,7 +135,8 @@
 		else if (state.replace_error) setMessage(state.replace_error);
 		const exportLink = document.querySelector('.urlsniff-export');
 		if (exportLink) {
-			if (state.active) {
+			// While a replacement is staged, the previous audit still owns the results and can be exported.
+			if (state.active && !state.pending_commit) {
 				exportLink.removeAttribute('href');
 				exportLink.setAttribute('aria-disabled', 'true');
 				exportLink.setAttribute('tabindex', '-1');
@@ -269,12 +274,12 @@
 			if (surface === 'menu') button.setAttribute('role', 'menuitem');
 			container.append(button);
 		};
-		addAction('Recheck', 'recheck', 'recheck');
+		addAction(text('actionRecheck'), 'recheck', 'recheck');
 		if (linkType === 'link') {
-			addAction('Edit URL', 'edit', 'edit');
-			addAction('Unlink', 'unlink', 'unlink');
+			addAction(text('actionEdit'), 'edit', 'edit');
+			addAction(text('actionUnlink'), 'unlink', 'unlink');
 		}
-		addAction('Dismiss', 'delete', 'dismiss');
+		addAction(text('actionDismiss'), 'delete', 'dismiss');
 	};
 	const closeActionMenu = (restoreFocus = false) => {
 		if (!actionMenu || actionMenu.hidden) return;
@@ -288,7 +293,7 @@
 		actionMenu = document.createElement('div');
 		actionMenu.className = 'urlsniff-action-menu';
 		actionMenu.setAttribute('role', 'menu');
-		actionMenu.setAttribute('aria-label', 'Result actions');
+		actionMenu.setAttribute('aria-label', text('resultActions'));
 		actionMenu.hidden = true;
 		document.querySelector('.urlsniff-results')?.append(actionMenu);
 		actionMenu.addEventListener('keydown', (event) => {
@@ -323,7 +328,7 @@
 	};
 	const labelTableCells = (table) => {
 		if (!table) return;
-		const labels = [...table.querySelectorAll('thead th')].map((heading) => heading.textContent.trim() || (heading.querySelector('input') ? 'Select' : ''));
+		const labels = [...table.querySelectorAll('thead th')].map((heading) => heading.textContent.trim() || (heading.querySelector('input') ? text('columnSelect') : ''));
 		table.querySelectorAll('tbody tr').forEach((row) => {
 			if (row.matches('[data-result-id]')) {
 				row.tabIndex = 0;
@@ -332,7 +337,7 @@
 			}
 			[...row.cells].forEach((cell, index) => {
 				if (cell.colSpan < 2) cell.dataset.label = labels[index] || '';
-				if (cell.classList.contains('urlsniff-mobile-actions')) cell.dataset.label = 'Actions';
+				if (cell.classList.contains('urlsniff-mobile-actions')) cell.dataset.label = text('columnActions');
 			});
 		});
 	};
@@ -346,7 +351,7 @@
 			const checkbox = document.createElement('input');
 			checkbox.type = 'checkbox';
 			checkbox.className = 'urlsniff-select-fix';
-			checkbox.setAttribute('aria-label', `Select broken link ${item.url}`);
+			checkbox.setAttribute('aria-label', format('selectBrokenLink', item.url));
 			selectCell.append(checkbox);
 		}
 		row.append(selectCell);
@@ -363,7 +368,7 @@
 		} else { urlCell.textContent = item.url || ''; }
 		if (item.final_url && item.final_url !== item.url) {
 			const redirected = document.createElement('small');
-			redirected.textContent = `Redirects to ${item.final_url}`;
+			redirected.textContent = format('redirectsTo', item.final_url);
 			urlCell.append(redirected);
 		}
 		row.append(urlCell);
@@ -373,17 +378,17 @@
 			editLink.href = safeUrl(item.edit_link);
 			editLink.textContent = item.post_title;
 			contentCell.append(editLink);
-		} else { contentCell.textContent = item.post_title || 'Content removed'; }
+		} else { contentCell.textContent = item.post_title || text('contentRemoved'); }
 		row.append(contentCell);
 		const typeCell = document.createElement('td');
-		typeCell.textContent = item.link_type === 'image' ? 'Image' : 'Link';
+		typeCell.textContent = item.link_type === 'image' ? text('typeImage') : text('typeLink');
 		row.append(typeCell);
 		const resultCell = document.createElement('td');
 		const badge = document.createElement('span');
 		const allowedStatuses = ['ok', 'broken', 'error', 'blocked', 'redirect_error'];
 		const status = allowedStatuses.includes(item.status) ? item.status : 'error';
 		badge.className = `urlsniff-badge urlsniff-status-${status}`;
-		badge.textContent = `${Number(item.status_code) ? `${Number(item.status_code)} · ` : ''}${status.replace(/_/g, ' ')}`;
+		badge.textContent = `${Number(item.status_code) ? `${Number(item.status_code)} · ` : ''}${statusText(status)}`;
 		resultCell.append(badge);
 		if (item.error) { const error = document.createElement('small'); error.textContent = item.error; resultCell.append(error); }
 		row.append(resultCell);
@@ -392,8 +397,8 @@
 			const input = document.createElement('input');
 			input.type = 'url';
 			input.className = 'urlsniff-fix-url';
-			input.placeholder = 'Enter a replacement URL';
-			input.setAttribute('aria-label', `Replacement URL for ${item.url}`);
+			input.placeholder = text('replacementPlaceholder');
+			input.setAttribute('aria-label', format('replacementUrlFor', item.url));
 			fixCell.append(input);
 		}
 		row.append(fixCell);
@@ -430,7 +435,7 @@
 			const cell = document.createElement('td');
 			cell.colSpan = 6;
 			cell.className = 'urlsniff-empty';
-			cell.textContent = 'No results match your filters. Start a scan to audit your content.';
+			cell.textContent = text('noResults');
 			empty.append(cell);
 			tbody.replaceChildren(empty);
 		}
@@ -440,13 +445,13 @@
 			const filters = [];
 			const search = document.querySelector('#urlsniff-search')?.value.trim();
 			const status = document.querySelector('.urlsniff-toolbar select[name="status"]')?.value;
-			if (search) filters.push(`${config.strings.searchFilter}: ${search}`);
-			if (status) filters.push(`${config.strings.statusFilter}: ${status.replace(/_/g, ' ')}`);
+			if (search) filters.push(format('searchFilterValue', search));
+			if (status) filters.push(format('statusFilterValue', statusText(status)));
 			const filterSummary = filters.length ? ` · ${filters.join(' · ')}` : '';
-			count.textContent = `${snapshot.total} results · ${(snapshot.counts || {}).broken || 0} broken${filterSummary}`;
+			count.textContent = `${format('resultsSummary', snapshot.total, (snapshot.counts || {}).broken || 0)}${filterSummary}`;
 		}
 		const footnote = document.querySelector('.urlsniff-footnote');
-		if (footnote) footnote.textContent = `${snapshot.total} results · ${config.strings.privacyFootnote}`;
+		if (footnote) footnote.textContent = format('footnote', snapshot.total, text('privacyFootnote'));
 		const pagination = document.querySelector('.urlsniff-pagination');
 		if (pagination) {
 			pagination.replaceChildren();
@@ -512,7 +517,7 @@
 			const change = scan.broken_change;
 			const values = [
 				scan.finished_at || '',
-				scan.status ? scan.status.charAt(0).toUpperCase() + scan.status.slice(1) : '',
+				scan.status ? statusText(scan.status) : '',
 				`${Number(scan.completed_posts) || 0} / ${Number(scan.total_posts) || 0}`,
 				String(Number(scan.result_count) || 0),
 				String(Number(scan.broken_count) || 0),
@@ -550,7 +555,7 @@
 			if (state.active) schedulePoll(retryDelay, runGeneration);
 		} catch (error) {
 			if (runGeneration !== generation || requestSequence !== refreshSequence) return;
-			setMessage(`${error.message} UrlSniff will retry automatically.`);
+			setMessage(format('retryAutomatically', error.message));
 			schedulePoll(Math.min(30000, retryDelay), runGeneration);
 			retryDelay = Math.min(30000, retryDelay * 2);
 		}
@@ -668,11 +673,11 @@
 				const dialog = document.querySelector('.urlsniff-fix-dialog');
 				const list = dialog?.querySelector('.urlsniff-fix-preview');
 				if (!dialog || !list || typeof dialog.showModal !== 'function') {
-					throw new Error('Your browser cannot open the secure fix-review dialog.');
+					throw new Error(text('fixDialogUnavailable'));
 				}
 				list.replaceChildren(...pendingFixes.map((fix) => {
 					const item = document.createElement('li');
-					item.textContent = `${fix.oldUrl} → ${fix.url}`;
+					item.textContent = format('fixPreviewItem', fix.oldUrl, fix.url);
 					return item;
 				}));
 				dialog.showModal();
@@ -693,8 +698,8 @@
 				pendingFixes = [];
 				const failures = (state.fix_results || []).filter((fix) => !fix.success);
 				const successes = (state.fix_results || []).length - failures.length;
-				const details = failures.map((fix) => `${fix.url}: ${fix.message}`).join(' ');
-				setMessage(`${config.strings.fixesApplied} ${successes} applied; ${failures.length} need attention. ${details}`.trim(), failures.length ? 'warning' : 'success');
+				const details = failures.map((fix) => format('fixFailureDetail', fix.url, fix.message)).join(' ');
+				setMessage(`${text('fixesApplied')} ${format('fixesSummary', successes, failures.length)} ${details}`.trim(), failures.length ? 'warning' : 'success');
 				return;
 			}
 			const row = rowFor(button);

@@ -33,6 +33,8 @@ jobs:
       - run: composer validate --strict
       - run: find . -name '*.php' -not -path './vendor/*' -print0 | xargs -0 -n1 php -l
       - run: composer test:standalone
+      - run: node --check assets/admin.js
+      - run: composer test:js
       - run: composer lint
       - name: Set up WordPress PHPUnit
         run: |

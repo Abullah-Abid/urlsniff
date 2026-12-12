@@ -1,8 +1,8 @@
 # UrlSniff User Guide
 
-UrlSniff 1.2.3 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.2.2.
+UrlSniff 1.2.4 helps WordPress site administrators find and review links and image URLs in site content. This guide describes the features included in version 1.2.4.
 
-**What UrlSniff keeps.** UrlSniff keeps one detailed audit, the current audit: the results of the most recent scan, with their row actions, bulk fixes and CSV export. It does not keep earlier detailed results; starting a new scan replaces them. What it keeps from earlier scans is a summary (status, dates, post and result counts, broken and error counts) on the Scan History page.
+**What UrlSniff keeps.** UrlSniff keeps one detailed audit, the current audit: the results of the most recent scan, with their row actions, bulk fixes and CSV export. It does not keep earlier detailed results and does not offer historical detailed-result snapshots; a replacement scan changes the current detailed results when it commits (see **Run your first scan**). What it keeps from earlier scans is a summary of counts (status, dates, post and result counts, broken and error counts) on the Scan History page.
 
 ## Requirements
 
@@ -13,7 +13,9 @@ UrlSniff 1.2.3 helps WordPress site administrators find and review links and ima
 - **PHP cURL extension** with SSL support, which UrlSniff uses to connect only to addresses it has validated.
 - **A direct outbound connection** from the WordPress server to the URLs being checked (no HTTP proxy configured in WordPress through `WP_PROXY_HOST`).
 - **PHP `max_execution_time` of at least 10 seconds** (or unlimited; 30 seconds or more is recommended). If a background scan has no time left to check any URL for three batches in a row, UrlSniff stops it, keeps the saved results and shows an error asking you to raise the limit.
-- WordPress scheduled tasks (WP-Cron) for background scans and automatic scans. WP-Cron must be able to run for a scan to keep progressing.
+- **Working DNS resolution** from the server. UrlSniff resolves each hostname itself and connects only to public addresses it has validated.
+- WordPress scheduled tasks (WP-Cron) for background scans and automatic scans. WP-Cron must be able to run for a scan to keep progressing, and scheduled scans need it too.
+- Outbound HTTP/HTTPS requests that your host allows. Hosting firewalls, security plugins, DNS restrictions, proxies and outbound request policies can block or change checks. UrlSniff does not bypass them and cannot guarantee that every URL can be checked.
 
 ### Hosting requirements and what happens when one is missing
 
@@ -23,7 +25,7 @@ Most hosts provide PHP DOM and PHP cURL by default. UrlSniff checks these requir
 
 > UrlSniff needs the PHP DOM extension (ext-dom, usually provided by the php-xml package) to read links and images from your content. Ask your host to enable it.
 
-Without DOM, UrlSniff cannot read your content, so it does not start a manual or scheduled scan and keeps your existing results. If DOM becomes unavailable while a scan is running, the scan is marked **Interrupted** and the results saved so far are kept.
+Without DOM, UrlSniff cannot read your content, so it does not start a manual or scheduled scan and keeps your existing results. If DOM is only found to be missing when the first background worker of a new scan runs, the new scan is cancelled before anything is replaced: your previous results and CSV export stay exactly as they were and the dashboard shows this message. Enable the extension, then start the scan again. If DOM becomes unavailable while a scan is running, the scan is marked **Interrupted** and the results saved so far are kept.
 
 **PHP cURL missing.** The notice reads:
 
@@ -53,7 +55,7 @@ Editing after a post moves: each result remembers the post address its relative 
 
 ## What is in the ZIP file
 
-The release ZIP (`urlsniff-1.2.3.zip`) contains a single `urlsniff` folder with the plugin: `urlsniff.php`, `uninstall.php`, the `includes` and `assets` folders, `readme.txt`, this `USER-GUIDE.md`, `CHANGELOG.md` and the `LICENSE`. It contains no development files, test files or third-party libraries, so it can be uploaded to WordPress as it is.
+The release ZIP (`urlsniff-1.2.4.zip`) contains a single `urlsniff` folder with the plugin: `urlsniff.php`, `uninstall.php`, the `includes` and `assets` folders, `readme.txt`, this `USER-GUIDE.md`, `CHANGELOG.md` and the `LICENSE`. It contains no development files, test files or third-party libraries, so it can be uploaded to WordPress as it is.
 
 ## Install and activate UrlSniff
 
@@ -63,7 +65,7 @@ The release ZIP (`urlsniff-1.2.3.zip`) contains a single `urlsniff` folder with 
 4. When installation finishes, select **Activate Plugin**.
 5. Open **UrlSniff** in the dashboard menu, then follow **Run your first scan** below: select **Start scan** and wait for the status to show **Completed**.
 
-Activation creates UrlSniff's database tables and default settings. Deactivating the plugin keeps its saved results and settings, but stops scheduled tasks. If a scan is in progress when you deactivate it, that scan is recorded as interrupted. When the plugin is active again, its configured automatic schedule can be restored.
+Activation creates UrlSniff's database tables and default settings. Deactivating the plugin keeps its saved results, settings and history, but stops UrlSniff's scheduled tasks. If a scan is in progress when you deactivate it, that scan is recorded as interrupted. On a multisite network, deactivating the plugin for the whole network does this on every site; deactivating it on a single site affects only that site. When the plugin is active again, its configured automatic schedule can be restored.
 
 ## Run your first scan
 
@@ -75,7 +77,7 @@ Activation creates UrlSniff's database tables and default settings. Deactivating
 
 If there are no existing result rows, UrlSniff starts without asking for confirmation. A new scan replaces the detailed results of the previous audit; scan-history summaries are kept separately.
 
-Your previous results are replaced only once the new scan can actually run. UrlSniff first checks the requirements for background work (PHP DOM and a PHP `max_execution_time` of at least 10 seconds, or unlimited) and then schedules the first background batch. The previous results are then removed only when that first background batch starts and passes its own checks, including the time limit that applies to background requests, which can differ from the limit of the dashboard request. Until then the dashboard and CSV export keep showing the previous audit, and if the background batch cannot run, the previous audit is restored with the reason shown above the results. If the scan cannot start (for example because PHP DOM is missing, the execution limit is too short, or WordPress cannot schedule the background task), UrlSniff shows the reason and keeps the previous results on the dashboard and in CSV export. This applies to manual scans and to automatic scans alike (an automatic scan shows its reason as a notice on the dashboard). After the host raises the limit, start the scan again and it runs normally.
+A replacement scan changes the current detailed results when it commits, and only then. Your previous results are replaced only once the new scan can actually run. UrlSniff first checks the requirements for background work (PHP DOM and a PHP `max_execution_time` of at least 10 seconds, or unlimited) and then schedules the first background batch. The previous results are then removed only when that first background batch starts and passes its own checks, including the time limit that applies to background requests, which can differ from the limit of the dashboard request. Until then the dashboard and CSV export keep showing the previous audit (you can still export it while the new scan waits for its first background batch), and if the background batch cannot run, the previous audit is restored with the reason shown above the results. If the scan cannot start (for example because PHP DOM is missing, the execution limit is too short or WordPress startup leaves the background worker less than a few seconds of it, or WordPress cannot schedule the background task), UrlSniff shows the reason and keeps the previous results on the dashboard and in CSV export. This applies to manual scans and to automatic scans alike (an automatic scan shows its reason as a notice on the dashboard). After the host raises the limit, start the scan again and it runs normally.
 
 ### What a scan checks
 
@@ -102,6 +104,10 @@ Common result statuses:
 - **Redirect error**: A redirect destination was missing or the redirect limit was reached.
 
 A non-404/410 response, such as a 403, rate limit, or server error, is not automatically classified as a broken link. Open the URL separately if you need to investigate further.
+
+### Inconclusive results
+
+HTTP **403** (the site refuses automated requests) and **429** (too many requests) are generally inconclusive, not proof that a URL is broken. So are server failures (HTTP 5xx), timeouts and other temporary network failures: they are shown as **Error**. Do not assume that every unsuccessful response is a permanently broken link. Open the URL in a browser, use **Recheck** later, and investigate before you edit or remove a link. Only HTTP 404 and 410 are shown as **Broken**.
 
 ### Row actions
 
@@ -156,11 +162,11 @@ Rechecks use the WordPress server to request the URL and do not change the post 
 
 ## Export results to CSV
 
-1. Wait until the scan is no longer active.
+1. Wait until the scan is no longer active. (While a replacement scan is waiting for its first background batch, the export contains the previous audit.)
 2. Select **Export CSV** above the results.
 3. Open the downloaded `urlsniff-results-YYYY-MM-DD.csv` file in a spreadsheet application.
 
-The export contains the current audit (the whole current result set), not just the visible page or filtered rows, and it does not include earlier scans: UrlSniff keeps no earlier detailed results. Its columns are URL, final URL, content title, post ID, type, HTTP status, result, error, and checked-at time in UTC. Export is unavailable during an active scan; results from an interrupted scan may still be available to export.
+The export contains the current audit (the whole current result set), not just the visible page or filtered rows, and it does not include earlier scans: UrlSniff keeps no earlier detailed results. Its columns are URL, final URL, content title, post ID, type, HTTP status, result, error, and checked-at time in UTC. Export is unavailable while a scan is changing the current results, which starts when a replacement scan commits and ends when it finishes; results from an interrupted scan may still be available to export.
 
 The file is built completely and checked before the download starts. If temporary storage is unavailable, a write fails or the file cannot be completed, UrlSniff shows an error and no file is sent, so a downloaded CSV is never silently incomplete.
 
@@ -234,7 +240,7 @@ Confirm that the content is in a public post type and has Published or Private s
 
 ### CSV export is unavailable
 
-Wait until the current scan completes or is interrupted, then select **Export CSV** again. The export is intentionally disabled while a scan is active. If the page says UrlSniff is busy with another operation, another export or a recheck is running; try again shortly.
+Wait until the current scan completes or is interrupted, then select **Export CSV** again. The export is intentionally disabled while a scan is changing the current results (after a replacement scan has committed, until it finishes); it stays available while a replacement is only waiting for its first background batch. If the page says UrlSniff is busy with another operation, another export or a recheck is running; try again shortly.
 
 ## Data retention and uninstalling
 

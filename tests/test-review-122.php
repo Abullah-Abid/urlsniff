@@ -1054,11 +1054,11 @@ class UrlSniff_Review_122_Test extends WP_Ajax_UnitTestCase {
 		$readme    = file_get_contents( $root . '/readme.txt' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		$guide     = file_get_contents( $root . '/USER-GUIDE.md' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		$changelog = file_get_contents( $root . '/changelog.md' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
-		$this->assertSame( '1.2.3', URLSNIFF_VERSION );
-		$this->assertStringContainsString( 'Stable tag: 1.2.3', $readme );
-		$this->assertStringContainsString( '= 1.2.3 =', $readme );
-		$this->assertStringContainsString( '## 1.2.3', $changelog );
-		$this->assertStringContainsString( 'Version: 1.2.3', (string) file_get_contents( $root . '/urlsniff.php' ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+		$this->assertSame( '1.2.4', URLSNIFF_VERSION );
+		$this->assertStringContainsString( 'Stable tag: 1.2.4', $readme );
+		$this->assertStringContainsString( '= 1.2.4 =', $readme );
+		$this->assertStringContainsString( '## 1.2.4', $changelog );
+		$this->assertStringContainsString( 'Version: 1.2.4', (string) file_get_contents( $root . '/urlsniff.php' ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 
 		$description = substr( $readme, (int) strpos( $readme, '== Description ==' ), (int) strpos( $readme, '== Requirements ==' ) - (int) strpos( $readme, '== Description ==' ) );
 		foreach ( array(
@@ -1086,7 +1086,7 @@ class UrlSniff_Review_122_Test extends WP_Ajax_UnitTestCase {
 			$this->assertStringContainsString( $phrase, $description, $phrase );
 		}
 		foreach ( array( $readme, $guide ) as $text ) {
-			$this->assertStringContainsString( 'urlsniff-1.2.3.zip', $text );
+			$this->assertStringContainsString( 'urlsniff-1.2.4.zip', $text );
 			$this->assertStringNotContainsString( 'urlsniff-1.2.2.zip', $text );
 			$this->assertStringContainsString( 'max_execution_time', $text );
 		}

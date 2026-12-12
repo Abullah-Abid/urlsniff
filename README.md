@@ -27,7 +27,8 @@ Every URL is checked directly from your own WordPress server. No paid external c
 - PHP cURL extension with SSL support and libcurl 7.59.0 or newer, used to pin each connection to the validated addresses.
 - PHP `max_execution_time` of at least 10 seconds, or unlimited (30 seconds or more recommended). A scan whose batches repeatedly have no time to check any URL is stopped with a clear error and its saved results are kept.
 - A direct outbound HTTP/HTTPS connection. If WordPress uses an HTTP proxy (`WP_PROXY_HOST`), checks that would go through it are shown as Blocked and are not sent, because a proxy chooses the destination address itself.
-- WP-Cron for background batches.
+- Working DNS resolution and outbound HTTP/HTTPS access that firewalls, security plugins or proxies do not block (UrlSniff cannot bypass them).
+- WP-Cron for background batches and scheduled scans.
 
 See the Requirements section of [readme.txt](readme.txt) and [USER-GUIDE.md](USER-GUIDE.md) for the exact dashboard messages.
 
@@ -65,6 +66,7 @@ resolver are the only way to guarantee that the validated IP is the one that is 
 ## Running the tests
 
 * `composer test:standalone` - dependency-free SSRF/DNS tests (no WordPress, no database).
+* `composer test:js` - Node behaviour test of the translated live results in `assets/admin.js` (no dependencies).
 * `composer test` - WordPress PHPUnit suite. Needs the WordPress test library and a **dedicated, disposable** MySQL database.
 
 ### Windows with XAMPP

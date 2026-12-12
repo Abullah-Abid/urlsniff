@@ -121,9 +121,94 @@ final class Admin {
 					'cancelAction'             => __( 'Cancel', 'urlsniff' ),
 					'invalidUrl'               => __( 'Enter a valid HTTP or HTTPS URL.', 'urlsniff' ),
 					'dialogUnavailable'        => __( 'This browser cannot open the UrlSniff action dialog.', 'urlsniff' ),
+					'unreadableResponse'       => __( 'The server returned an unreadable response.', 'urlsniff' ),
+					'requestFailed'            => __( 'Request failed.', 'urlsniff' ),
+					'readyToScan'              => __( 'Ready to scan', 'urlsniff' ),
+					'preparingScan'            => __( 'Preparing scan', 'urlsniff' ),
+					/* translators: 1: number of posts scanned, 2: total number of posts. */
+					'scanningProgress'         => __( 'Scanning %1$s of %2$s posts', 'urlsniff' ),
+					/* translators: 1: number of posts scanned, 2: total number of posts, 3: percentage. */
+					'scanningProgressPercent'  => __( 'Scanning %1$s of %2$s posts (%3$s%%)', 'urlsniff' ),
+					/* translators: 1: number of posts scanned, 2: total number of posts. */
+					'completedProgress'        => __( 'Completed · %1$s of %2$s posts', 'urlsniff' ),
+					'completedNoContent'       => __( 'Completed · no content to scan', 'urlsniff' ),
+					/* translators: 1: number of posts completed, 2: total number of posts. */
+					'interruptedProgress'      => __( 'Scan interrupted · %1$s of %2$s posts completed', 'urlsniff' ),
+					'actionRecheck'            => __( 'Recheck', 'urlsniff' ),
+					'actionEdit'               => __( 'Edit URL', 'urlsniff' ),
+					'actionUnlink'             => __( 'Unlink', 'urlsniff' ),
+					'actionDismiss'            => __( 'Dismiss', 'urlsniff' ),
+					'resultActions'            => __( 'Result actions', 'urlsniff' ),
+					'columnSelect'             => __( 'Select', 'urlsniff' ),
+					'columnActions'            => __( 'Actions', 'urlsniff' ),
+					/* translators: %s: URL of the broken link. */
+					'selectBrokenLink'         => __( 'Select broken link %s', 'urlsniff' ),
+					/* translators: %s: URL the link redirects to. */
+					'redirectsTo'              => __( 'Redirects to %s', 'urlsniff' ),
+					'contentRemoved'           => __( 'Content removed', 'urlsniff' ),
+					'typeImage'                => __( 'Image', 'urlsniff' ),
+					'typeLink'                 => __( 'Link', 'urlsniff' ),
+					'statusOk'                 => self::status_label( 'ok' ),
+					'statusBroken'             => self::status_label( 'broken' ),
+					'statusError'              => self::status_label( 'error' ),
+					'statusBlocked'            => self::status_label( 'blocked' ),
+					'statusRedirectError'      => self::status_label( 'redirect_error' ),
+					'statusCompleted'          => self::status_label( 'completed' ),
+					'statusInterrupted'        => self::status_label( 'interrupted' ),
+					'replacementPlaceholder'     => __( 'Enter a replacement URL', 'urlsniff' ),
+					/* translators: %s: URL of the broken link being replaced. */
+					'replacementUrlFor'        => __( 'Replacement URL for %s', 'urlsniff' ),
+					'noResults'                => __( 'No results match your filters. Start a scan to audit your content.', 'urlsniff' ),
+					/* translators: 1: number of results, 2: number of broken results. */
+					'resultsSummary'           => __( '%1$s results · %2$s broken', 'urlsniff' ),
+					/* translators: %s: search term used to filter results. */
+					'searchFilterValue'        => __( 'Search: %s', 'urlsniff' ),
+					/* translators: %s: result status used to filter results. */
+					'statusFilterValue'        => __( 'Status: %s', 'urlsniff' ),
+					/* translators: 1: number of results, 2: privacy notice. */
+					'footnote'                 => __( '%1$s results · %2$s', 'urlsniff' ),
+					/* translators: %s: error message. */
+					'retryAutomatically'       => __( '%s UrlSniff will retry automatically.', 'urlsniff' ),
+					'fixDialogUnavailable'     => __( 'Your browser cannot open the secure fix-review dialog.', 'urlsniff' ),
+					/* translators: 1: old URL, 2: new URL. */
+					'fixPreviewItem'           => __( '%1$s → %2$s', 'urlsniff' ),
+					/* translators: 1: number of repairs applied, 2: number of repairs needing attention. */
+					'fixesSummary'             => __( '%1$s applied; %2$s need attention.', 'urlsniff' ),
+					/* translators: 1: URL, 2: error message. */
+					'fixFailureDetail'         => __( '%1$s: %2$s', 'urlsniff' ),
 				),
 			)
 		);
+	}
+	/**
+	 * Translated label for a result or scan status.
+	 *
+	 * @param string $status Status key.
+	 * @return string
+	 */
+	public static function status_label( $status ) {
+		$labels = array(
+			'ok'             => __( 'OK', 'urlsniff' ),
+			'broken'         => __( 'Broken', 'urlsniff' ),
+			'error'          => __( 'Error', 'urlsniff' ),
+			'blocked'        => __( 'Blocked', 'urlsniff' ),
+			'redirect_error' => __( 'Redirect error', 'urlsniff' ),
+			'completed'      => __( 'Completed', 'urlsniff' ),
+			'interrupted'    => __( 'Interrupted', 'urlsniff' ),
+			'preparing'      => __( 'Preparing', 'urlsniff' ),
+			'scanning'       => __( 'Scanning', 'urlsniff' ),
+		);
+		$status = (string) $status;
+		return $labels[ $status ] ?? ucfirst( str_replace( '_', ' ', $status ) );
+	}
+	/**
+	 * Translated label for a result type.
+	 *
+	 * @param string $type Result type, link or image.
+	 * @return string
+	 */
+	public static function type_label( $type ) {
+		return 'image' === $type ? __( 'Image', 'urlsniff' ) : __( 'Link', 'urlsniff' );
 	}
 	/**
 	 * Verify the current administrator can perform an AJAX action.
@@ -940,7 +1025,7 @@ final class Admin {
 			$guarded = true;
 			$running = true;
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- $query is dynamically generated by wp_update_post(); appending the separately prepared condition is the existing SQL behavior.
-			$affected = $wpdb->query( $query . $wpdb->prepare( ' AND `post_content` = %s', $expected ) );
+			$affected = $wpdb->query( $query . $this->exact_content_condition( $expected ) );
 			$running  = false;
 			if ( false === $affected ) {
 				$conflict_hit = true;
@@ -978,6 +1063,28 @@ final class Admin {
 			return $updated;
 		}
 		return $updated ? true : new \WP_Error( 'urlsniff_content_update_failed', __( 'The content update did not succeed.', 'urlsniff' ) );
+	}
+	/**
+	 * SQL condition that matches the stored post content only when it is byte-for-byte equal to the expected content.
+	 *
+	 * A plain `post_content = 'text'` follows the column collation (utf8mb4_unicode_520_ci on a default WordPress
+	 * install), which ignores case, accents and trailing spaces, so a concurrent edit that only changes those would
+	 * pass the check. Casting both sides to binary strings compares bytes. The expected text is first converted to
+	 * the column's own character set so both sides use the same byte representation.
+	 *
+	 * @param string $expected Exact content the repair was prepared from.
+	 * @return string SQL fragment starting with " AND ".
+	 */
+	private function exact_content_condition( $expected ) {
+		global $wpdb;
+		$charset = $wpdb->get_col_charset( $wpdb->posts, 'post_content' );
+		$value   = '%s';
+		if ( is_string( $charset ) && preg_match( '/^[a-z0-9_]+$/i', $charset ) ) {
+			// The character set name comes from the database's own column metadata and only has identifier characters.
+			$value = 'CONVERT( %s USING ' . $charset . ' )';
+		}
+		$format = ' AND CAST( `post_content` AS BINARY ) = CAST( ' . $value . ' AS BINARY )';
+		return $wpdb->prepare( $format, $expected ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- The format only differs by a validated character set name; the content is a placeholder.
 	}
 	/**
 	 * Delete one result row.
@@ -1111,7 +1218,7 @@ final class Admin {
 		}
 		if ( in_array( $status, array( 'ok', 'broken', 'error', 'blocked', 'redirect_error' ), true ) ) {
 			/* translators: %s: result status used to filter results. */
-			$active_filters[] = sprintf( __( 'Status: %s', 'urlsniff' ), ucfirst( str_replace( '_', ' ', $status ) ) );
+			$active_filters[] = sprintf( __( 'Status: %s', 'urlsniff' ), self::status_label( $status ) );
 		}
 		/* translators: %1$d: number of results; %2$d: number of broken results. */
 		$result_count_label = sprintf( __( '%1$d results · %2$d broken', 'urlsniff' ), $total, $result_counts['broken'] );
@@ -1161,9 +1268,9 @@ final class Admin {
 			<?php
 			foreach ( array( 'broken', 'ok', 'error', 'blocked', 'redirect_error' ) as $option ) :
 				?>
-				<option value="<?php echo esc_attr( $option ); ?>" <?php selected( $status, $option ); ?>><?php echo esc_html( ucfirst( str_replace( '_', ' ', $option ) ) ); ?></option><?php endforeach; ?></select><button class="button"><?php esc_html_e( 'Filter', 'urlsniff' ); ?></button><span class="urlsniff-result-count" aria-live="polite"><?php echo esc_html( $result_count_label ); ?></span></form><button type="button" class="button urlsniff-review-fixes" disabled><?php esc_html_e( 'Preview selected fixes', 'urlsniff' ); ?></button><a class="button urlsniff-export" data-urlsniff-href="<?php echo esc_url( $export_url ); ?>" 
+				<option value="<?php echo esc_attr( $option ); ?>" <?php selected( $status, $option ); ?>><?php echo esc_html( self::status_label( $option ) ); ?></option><?php endforeach; ?></select><button class="button"><?php esc_html_e( 'Filter', 'urlsniff' ); ?></button><span class="urlsniff-result-count" aria-live="polite"><?php echo esc_html( $result_count_label ); ?></span></form><button type="button" class="button urlsniff-review-fixes" disabled><?php esc_html_e( 'Preview selected fixes', 'urlsniff' ); ?></button><a class="button urlsniff-export" data-urlsniff-href="<?php echo esc_url( $export_url ); ?>" 
 				<?php
-				if ( $progress['active'] ) :
+				if ( $progress['active'] && ! $progress['pending_commit'] ) :
 					?>
 				aria-disabled="true" tabindex="-1"
 								<?php
@@ -1200,7 +1307,7 @@ else :
 	esc_html_e( 'Content removed', 'urlsniff' );
 				endif;
 ?>
-</td><td><?php echo esc_html( ucfirst( $row->link_type ) ); ?></td><td><span class="urlsniff-badge urlsniff-status-<?php echo esc_attr( $row->status ); ?>"><?php echo esc_html( $row->status_code ? $row->status_code . ' · ' . ucfirst( str_replace( '_', ' ', $row->status ) ) : ucfirst( $row->status ) ); ?></span>
+</td><td><?php echo esc_html( self::type_label( $row->link_type ) ); ?></td><td><span class="urlsniff-badge urlsniff-status-<?php echo esc_attr( $row->status ); ?>"><?php echo esc_html( $row->status_code ? $row->status_code . ' · ' . self::status_label( $row->status ) : self::status_label( $row->status ) ); ?></span>
 					<?php
 					if ( $row->error ) :
 						?>
@@ -1457,7 +1564,7 @@ else :
 				foreach ( $history['rows'] as $scan ) :
 								$change = null !== $scan['broken_change'] ? sprintf( '%+d', $scan['broken_change'] ) : '—';
 					?>
-					<tr><td><?php echo esc_html( $scan['finished_at'] ); ?></td><td><?php echo esc_html( ucfirst( $scan['status'] ) ); ?></td><td><?php echo esc_html( $scan['completed_posts'] . ' / ' . $scan['total_posts'] ); ?></td><td><?php echo esc_html( $scan['result_count'] ); ?></td><td><?php echo esc_html( $scan['broken_count'] ); ?></td><td><?php echo esc_html( $change ); ?></td><td><?php echo esc_html( $scan['error_count'] ); ?></td></tr>
+					<tr><td><?php echo esc_html( $scan['finished_at'] ); ?></td><td><?php echo esc_html( self::status_label( $scan['status'] ) ); ?></td><td><?php echo esc_html( $scan['completed_posts'] . ' / ' . $scan['total_posts'] ); ?></td><td><?php echo esc_html( $scan['result_count'] ); ?></td><td><?php echo esc_html( $scan['broken_count'] ); ?></td><td><?php echo esc_html( $change ); ?></td><td><?php echo esc_html( $scan['error_count'] ); ?></td></tr>
 					<?php
 endforeach; if ( empty( $history['rows'] ) ) :
 					?>
@@ -1766,12 +1873,24 @@ endforeach; if ( empty( $history['rows'] ) ) :
 		return Scanner::instance()->when_idle(
 			function ( $lock ) use ( $output, &$bytes ) {
 				global $wpdb;
+				// While a replacement is staged the previous audit still owns every row. The first worker needs this same
+				// lock to commit, so it cannot replace the rows until the export is finished.
+				$before = Scanner::instance()->get_progress();
 				$max_id = $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(id) FROM %i', Database::table_name() ) );
 				if ( null === $max_id && '' !== $wpdb->last_error ) {
 					return new \WP_Error( 'urlsniff_csv_read_failed', __( 'The results could not be read, so the CSV export was not created.', 'urlsniff' ) );
 				}
-				return $this->write_csv( $output, (int) $max_id, $lock, $bytes );
-			}
+				$written = $this->write_csv( $output, (int) $max_id, $lock, $bytes );
+				if ( true === $written ) {
+					// The audit that owns the results must be the same one at the end as at the start.
+					$after = Scanner::instance()->get_progress();
+					if ( $after['scan_id'] !== $before['scan_id'] || $after['pending_commit'] !== $before['pending_commit'] ) {
+						return new \WP_Error( 'urlsniff_scan_ownership_lost', __( 'The CSV export stopped because the scan changed while it was being created, so it was not created.', 'urlsniff' ) );
+					}
+				}
+				return $written;
+			},
+			true
 		);
 	}
 

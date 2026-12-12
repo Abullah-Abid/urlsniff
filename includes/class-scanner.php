@@ -114,11 +114,44 @@ final class Scanner {
 	/**
 	 * Stop scheduled work and mark an active scan interrupted.
 	 *
+	 * Deactivating for the whole network does this for every site; deactivating on a single site only affects that
+	 * site. Settings, results and history are never removed.
+	 *
+	 * @param bool $network_wide Whether WordPress is deactivating the plugin for the whole network (passed by the deactivation hook).
 	 * @return void
 	 */
-	public static function deactivate() {
+	public static function deactivate( $network_wide = false ) {
+		if ( ! $network_wide || ! is_multisite() ) {
+			self::deactivate_site();
+			return;
+		}
+		$site_ids = get_sites(
+			array(
+				'fields' => 'ids',
+				'number' => 0,
+			)
+		);
+		foreach ( (array) $site_ids as $site_id ) {
+			switch_to_blog( (int) $site_id );
+			try {
+				self::deactivate_site();
+			} catch ( \Throwable $error ) {
+				// One broken site must not leave the remaining sites with running scans or scheduled events.
+				unset( $error );
+			} finally {
+				restore_current_blog();
+			}
+		}
+	}
+
+	/**
+	 * Interrupt the active scan and clear every UrlSniff scheduled event of the current site.
+	 *
+	 * @return void
+	 */
+	private static function deactivate_site() {
 		update_option( self::DEACTIVATION_OPTION, 1, false );
-		wp_unschedule_hook( 'urlsniff_process_batch' );
+		wp_unschedule_hook( self::BATCH_HOOK );
 		wp_clear_scheduled_hook( self::SCHEDULE_HOOK );
 		$scanner = self::instance();
 		$lock    = $scanner->acquire_lock();
@@ -130,7 +163,7 @@ final class Scanner {
 			delete_option( self::DEACTIVATION_OPTION );
 		} finally {
 			$scanner->release_lock( $lock );
-			wp_unschedule_hook( 'urlsniff_process_batch' );
+			wp_unschedule_hook( self::BATCH_HOOK );
 			wp_clear_scheduled_hook( self::SCHEDULE_HOOK );
 		}
 	}
@@ -636,16 +669,20 @@ final class Scanner {
 	 * Run an operation while no scan is active and the scan lock is held.
 	 *
 	 * @param callable $operation Operation to run.
+	 * @param bool     $allow_pending Also run while a replacement scan is staged but not committed. Only operations that
+	 *                                merely read the previous audit may set this: the first worker needs this same lock
+	 *                                to commit, so it cannot replace the results while the operation runs.
 	 * @return mixed|\WP_Error
 	 */
-	public function when_idle( callable $operation ) {
+	public function when_idle( callable $operation, $allow_pending = false ) {
 		$lock = $this->acquire_lock();
 		if ( is_wp_error( $lock ) ) {
 			return $lock;
 		}
 		try {
 			$this->reconcile_locked( $lock );
-			if ( $this->get_progress()['active'] ) {
+			$progress = $this->get_progress();
+			if ( $progress['active'] && ! ( $allow_pending && $progress['pending_commit'] ) ) {
 				return new \WP_Error( 'urlsniff_scan_active', __( 'This action is unavailable while a scan is running.', 'urlsniff' ) );
 			}
 			return call_user_func( $operation, $lock );
@@ -728,6 +765,21 @@ final class Scanner {
 				$this->interrupt( $state, self::time_limit_message( $limit ) );
 				$this->finish_batch( $state, $lock, $scan_id, false, false );
 				return;
+			}
+			if ( ! empty( $state['pending_commit'] ) && ! self::dom_available() ) {
+				// Without the PHP DOM extension no post could be read, so the replacement could only erase the previous
+				// audit. Nothing has been replaced yet: restore the previous audit and explain what to enable.
+				$this->abort_pending( $state, $lock, $scan_id, self::dom_message() . ' ' . __( 'No scan was started and your existing results were kept.', 'urlsniff' ) );
+				return;
+			}
+			if ( ! empty( $state['pending_commit'] ) && ! empty( $state['previous']['scan_id'] ) ) {
+				// Startup may already have used most of this request's time. With less than one check's worth of budget
+				// left no useful work can happen, so the previous audit must not be replaced by an empty scan.
+				$remaining = self::batch_time_budget();
+				if ( $remaining < self::MIN_CHECK_TIME ) {
+					$this->abort_pending( $state, $lock, $scan_id, self::budget_message( $remaining ) . ' ' . __( 'No scan was started and your existing results were kept.', 'urlsniff' ) );
+					return;
+				}
 			}
 			$deadline = $started + $budget;
 			// Schedule the continuation before any network work. If this worker is killed, the continuation runs after
@@ -982,6 +1034,22 @@ final class Scanner {
 	public static function short_time_limit() {
 		$limit = (int) ini_get( 'max_execution_time' );
 		return $limit > 0 && $limit < self::MIN_WORKER_TIME ? $limit : 0;
+	}
+
+	/**
+	 * Administrator-facing text for a worker that started with too little execution time left.
+	 *
+	 * @param float $remaining Seconds of budget left when the worker started.
+	 * @return string
+	 */
+	public static function budget_message( $remaining ) {
+		$limit = (int) ini_get( 'max_execution_time' );
+		if ( $limit > 0 ) {
+			/* translators: 1: seconds of execution time left, 2: PHP max_execution_time in seconds, 3: minimum seconds UrlSniff needs for one check. */
+			return sprintf( __( 'Only %1$s seconds were left of PHP\'s max_execution_time (%2$d seconds) when the background worker started, which is less than the %3$s seconds UrlSniff needs to check one URL. Ask your host to raise max_execution_time to 30 seconds or more (or reduce what WordPress loads on cron requests), then start a new scan.', 'urlsniff' ), number_format_i18n( max( 0, $remaining ), 1 ), $limit, number_format_i18n( self::MIN_CHECK_TIME, 0 ) );
+		}
+		/* translators: %s: minimum seconds UrlSniff needs for one check. */
+		return sprintf( __( 'The background worker was given less than the %s seconds UrlSniff needs to check one URL. Check any filter that shortens the batch time budget, then start a new scan.', 'urlsniff' ), number_format_i18n( self::MIN_CHECK_TIME, 0 ) );
 	}
 
 	/**
@@ -1417,19 +1485,22 @@ final class Scanner {
 		$total = absint( $state['total'] ?? 0 );
 		$done  = min( $total, absint( $state['done'] ?? 0 ) );
 		return array(
-			'scan_id'       => sanitize_text_field( $state['scan_id'] ?? '' ),
-			'active'        => ! empty( $state['active'] ),
-			'status'        => sanitize_key( $state['status'] ?? 'ready' ),
-			'total'         => $total,
-			'done'          => $done,
-			'percent'       => $total > 0 ? min( 100, (int) floor( 100 * $done / $total ) ) : null,
-			'started'       => absint( $state['started'] ?? 0 ),
-			'finished'      => absint( $state['finished'] ?? 0 ),
-			'error'         => sanitize_text_field( $state['error'] ?? '' ),
-			'history_error' => sanitize_text_field( $state['history_error'] ?? '' ),
+			'scan_id'        => sanitize_text_field( $state['scan_id'] ?? '' ),
+			'active'         => ! empty( $state['active'] ),
+			'status'         => sanitize_key( $state['status'] ?? 'ready' ),
+			'total'          => $total,
+			'done'           => $done,
+			'percent'        => $total > 0 ? min( 100, (int) floor( 100 * $done / $total ) ) : null,
+			'started'        => absint( $state['started'] ?? 0 ),
+			'finished'       => absint( $state['finished'] ?? 0 ),
+			'error'          => sanitize_text_field( $state['error'] ?? '' ),
+			'history_error'  => sanitize_text_field( $state['history_error'] ?? '' ),
 			// Why the most recent replacement scan could not start (the previous audit is shown meanwhile).
-			'replace_error' => sanitize_text_field( $state['replacement_error'] ?? '' ),
+			'replace_error'  => sanitize_text_field( $state['replacement_error'] ?? '' ),
+			// A replacement scan is staged but has not committed: the previous audit still owns the current results.
+			'pending_commit' => ! empty( $state['active'] ) && ! empty( $state['pending_commit'] ),
 		);
+
 	}
 
 	/**

@@ -21,6 +21,7 @@
     "lint": "phpcs --standard=phpcs.xml.dist",
     "test": "phpunit",
     "test:standalone": "php tests/standalone/run.php",
+    "test:js": "node tests/js/localization.test.js",
     "build": "bash bin/build.sh"
   }
 }

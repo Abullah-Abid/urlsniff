@@ -973,12 +973,12 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 		$guide     = file_get_contents( $root . '/USER-GUIDE.md' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		$readme    = file_get_contents( $root . '/readme.txt' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 		$changelog = file_get_contents( $root . '/changelog.md' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
-		$this->assertSame( '1.2.3', URLSNIFF_VERSION );
-		$this->assertStringContainsString( 'Stable tag: 1.2.3', $readme );
-		$this->assertStringContainsString( 'UrlSniff 1.2.3', $guide );
-		$this->assertStringContainsString( '## 1.2.3', $changelog );
+		$this->assertSame( '1.2.4', URLSNIFF_VERSION );
+		$this->assertStringContainsString( 'Stable tag: 1.2.4', $readme );
+		$this->assertStringContainsString( 'UrlSniff 1.2.4', $guide );
+		$this->assertStringContainsString( '## 1.2.4', $changelog );
 		$this->assertStringContainsString( '## 1.2.1', $changelog );
-		$this->assertStringContainsString( '= 1.2.3 =', $readme );
+		$this->assertStringContainsString( '= 1.2.4 =', $readme );
 		$this->assertStringContainsString( '= 1.2.1 =', $readme );
 		foreach ( array( $guide, $readme ) as $text ) {
 			$this->assertStringContainsString( 'summary', $text );
@@ -987,7 +987,7 @@ class UrlSniff_Review_121_Test extends WP_Ajax_UnitTestCase {
 			$this->assertStringContainsString( 'root-relative', $text );
 		}
 		$this->assertStringContainsString( 'does not keep earlier detailed results', $guide );
-		$this->assertStringContainsString( 'urlsniff-1.2.3.zip', $guide );
+		$this->assertStringContainsString( 'urlsniff-1.2.4.zip', $guide );
 		$this->assertStringContainsString( 'different schemes, hosts or ports', $guide );
 		$this->assertStringContainsString( 'other non-conflicting replacements for that post can still apply', $guide );
 		// The 1.2.0 entry is consolidated: no entry contradicts or "corrects" another one.
